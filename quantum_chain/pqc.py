@@ -1,4 +1,4 @@
-"""Post-quantum signatures. Production is NIST PQC (FIPS 204/205 + Falcon) — no HMAC demo."""
+"""Post-quantum signatures: 5 NIST standards (FIPS 204 ML-DSA + FIPS 205 SLH-DSA) + 2 DUAL-PQC hybrids (no HMAC demo; optional legacy Falcon-512 is not part of the 7 active suites)."""
 from __future__ import annotations
 
 import base64
@@ -46,7 +46,6 @@ SUPPORTED_ALGORITHMS = (
     "slh-dsa",
     "dual-s",
     "dual",
-    "falcon",
 )
 
 _ALIASES = {

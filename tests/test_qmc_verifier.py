@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
 from quantum_chain.pqc import (  # noqa: E402
     EXPECTED_PK_BYTES_BY_ALGO,
     EXPECTED_SIG_BYTES_BY_ALGO,
+    SUPPORTED_ALGORITHMS,
     generate_keypair,
     sign_message,
     verify_signature,
@@ -44,6 +45,7 @@ ALL_SEVEN_SUITES = (
 @pytest.mark.parametrize("suite", ALL_SEVEN_SUITES)
 def test_pqc_keygen_sign_verify_all_seven_suites(suite: str) -> None:
     """Every supported suite must keygen, derive 40-hex address, sign, verify, and reject tampering."""
+    assert "falcon" not in SUPPORTED_ALGORITHMS
     wallet = create_wallet(algorithm=suite)
     assert wallet["algorithm"] == suite
     assert len(wallet["address"]) == 40

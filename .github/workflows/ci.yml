@@ -32,3 +32,11 @@ jobs:
         run: |
           python3 run_qchain_voter.py --init-key --suite dual-s --out /tmp/ci_voter_wallet.json
           python3 run_qchain_voter.py --init-key --suite slh-dsa-128s --out /tmp/ci_voter_slh.json
+
+      - name: Verify Docker voter quickstart build and keygen
+        run: |
+          docker build -f Dockerfile.voter -t qmc-voter .
+          docker run --rm -v "${{ github.workspace }}:/work" qmc-voter \
+            python3 run_qchain_voter.py --init-key --suite dual-s --out /work/ci_docker_wallet.json
+          test -s "${{ github.workspace }}/ci_docker_wallet.json"
+          rm -f "${{ github.workspace }}/ci_docker_wallet.json"
