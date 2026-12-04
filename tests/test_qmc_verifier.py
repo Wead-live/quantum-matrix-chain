@@ -70,6 +70,40 @@ def test_pqc_keygen_sign_verify_all_seven_suites(suite: str) -> None:
     assert wrong_key["valid"] is False
 
 
+def test_wallet_suite_disambiguation_without_explicit_algorithm() -> None:
+    """Ambiguous-length suites (slh-dsa-128s vs slh-dsa; dual-s vs dual) must sign via stored wallet suite or hint and fail closed if unknown."""
+    import base64
+    from quantum_blockchain.wallet import _HINT_LOCK, _SK_ALGO_HINTS, sign_transaction, verify_transaction_signature
+
+    for suite, expected_sig_len in (
+        ("slh-dsa-128s", 7856),
+        ("slh-dsa", 17088),
+        ("dual-s", 10276),
+        ("dual", 19508),
+    ):
+        w = create_wallet(algorithm=suite)
+        msg = f"wallet-dispatch-{suite}"
+        # 1. Passing full wallet dict uses stored wallet["algorithm"]
+        sig_from_wallet = sign_transaction(msg, w)
+        assert len(base64.b64decode(sig_from_wallet)) == expected_sig_len
+        assert verify_transaction_signature(msg, sig_from_wallet, w["public_key"]) is True
+
+        # 2. Passing raw secret_key in the same process resolves via registered SHA-256 hint
+        sig_from_sk = sign_transaction(msg, w["secret_key"])
+        assert len(base64.b64decode(sig_from_sk)) == expected_sig_len
+        assert verify_transaction_signature(msg, sig_from_sk, w["public_key"]) is True
+
+    # 3. Unknown/cleared hint for 64-byte or 2624-byte secret key must fail closed rather than mis-signing
+    raw_slh_sk = base64.b64encode(b"\x11" * 64).decode("utf-8")
+    raw_dual_sk = base64.b64encode(b"\x22" * 2624).decode("utf-8")
+    with _HINT_LOCK:
+        _SK_ALGO_HINTS.clear()
+    with pytest.raises(ValueError, match="Ambiguous"):
+        sign_transaction("msg", raw_slh_sk)
+    with pytest.raises(ValueError, match="Ambiguous"):
+        sign_transaction("msg", raw_dual_sk)
+
+
 def test_witness_anti_spam_fee_rules() -> None:
     """Witnesses <= 4,000 B pay flat 0.001 QWD; larger witnesses pay 1e-6 QWD per extra byte."""
     import base64

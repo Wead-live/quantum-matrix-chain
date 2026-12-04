@@ -10,7 +10,12 @@ from typing import Dict
 from .config import load_chain_config
 from .consensus import generate_quantum_proof, generate_quantum_seed
 from .models import Block, Transaction, compute_tx_id
-from .wallet import address_from_public_key, create_wallet, sign_transaction
+from .wallet import (
+    address_from_public_key,
+    create_wallet,
+    register_wallet_algorithm,
+    sign_transaction,
+)
 
 
 def _system_wallet_path() -> str:
@@ -37,11 +42,13 @@ def load_or_create_minter_wallet() -> Dict[str, str]:
     if os.path.exists(wallet_path):
         with open(wallet_path, "r", encoding="utf-8") as handle:
             wallet = json.load(handle)
+            algo = str(wallet.get("algorithm", "dilithium"))
+            register_wallet_algorithm(str(wallet["secret_key"]), algo)
             return {
                 "address": str(wallet["address"]),
                 "public_key": str(wallet["public_key"]),
                 "secret_key": str(wallet["secret_key"]),
-                "algorithm": str(wallet.get("algorithm", "dilithium")),
+                "algorithm": algo,
             }
     wallet = create_wallet()
     with open(wallet_path, "w", encoding="utf-8") as handle:
@@ -65,11 +72,13 @@ def load_or_create_validator_wallet(index: int) -> Dict[str, str]:
     if os.path.exists(wallet_path):
         with open(wallet_path, "r", encoding="utf-8") as handle:
             wallet = json.load(handle)
+            algo = str(wallet.get("algorithm", "dilithium"))
+            register_wallet_algorithm(str(wallet["secret_key"]), algo)
             return {
                 "address": str(wallet["address"]),
                 "public_key": str(wallet["public_key"]),
                 "secret_key": str(wallet["secret_key"]),
-                "algorithm": str(wallet.get("algorithm", "dilithium")),
+                "algorithm": algo,
             }
     wallet = create_wallet()
     with open(wallet_path, "w", encoding="utf-8") as handle:
@@ -84,11 +93,13 @@ def load_or_create_system_wallet() -> Dict[str, str]:
     if os.path.exists(wallet_path):
         with open(wallet_path, "r", encoding="utf-8") as handle:
             wallet = json.load(handle)
+            algo = str(wallet.get("algorithm", "dilithium"))
+            register_wallet_algorithm(str(wallet["secret_key"]), algo)
             return {
                 "address": str(wallet["address"]),
                 "public_key": str(wallet["public_key"]),
                 "secret_key": str(wallet["secret_key"]),
-                "algorithm": str(wallet.get("algorithm", "dilithium")),
+                "algorithm": algo,
             }
 
     wallet = create_wallet()
@@ -126,7 +137,7 @@ def create_genesis_block(system_wallet: Dict[str, str]) -> Block:
         chain_id=mint_tx.chain_id,
         tx_type=mint_tx.tx_type,
     )
-    mint_tx.signature = sign_transaction(mint_tx.tx_id, system_wallet["secret_key"])
+    mint_tx.signature = sign_transaction(mint_tx.tx_id, system_wallet)
 
     seed = generate_quantum_seed()
     proof = generate_quantum_proof(seed, shots=1000, use_hardware=True)
@@ -142,5 +153,5 @@ def create_genesis_block(system_wallet: Dict[str, str]) -> Block:
         validator_public_key=system_wallet["public_key"],
     )
     block.finalize()
-    block.signature = sign_transaction(block.hash, system_wallet["secret_key"])
+    block.signature = sign_transaction(block.hash, system_wallet)
     return block

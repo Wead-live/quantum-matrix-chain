@@ -164,7 +164,7 @@ class BlockProducer:
                 chain_id=tx.chain_id,
                 tx_type=tx.tx_type,
             )
-            tx.signature = sign_transaction(tx.tx_id, self.system_wallet["secret_key"])
+            tx.signature = sign_transaction(tx.tx_id, self.system_wallet)
             ok, msg = self.chain.submit_transaction(tx)
             print(f"[QCHAIN] quorum fund val{index}={addr} queued={ok} {msg}")
             if ok:
@@ -304,7 +304,7 @@ class BlockProducer:
             secret_key=self.system_wallet["secret_key"],
         )
         block.finalize()
-        block.signature = sign_transaction(block.hash, self.system_wallet["secret_key"])
+        block.signature = sign_transaction(block.hash, self.system_wallet)
         block.votes = [
             {
                 "address": self.system_wallet["address"],

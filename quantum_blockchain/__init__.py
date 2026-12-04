@@ -193,6 +193,6 @@ def _fund_minter_pool(chain, system_wallet: Dict[str, str], minter_wallet: Dict[
         tx.sender, tx.recipient, tx.value, tx.data, tx.timestamp, tx.nonce,
         gas_limit=tx.gas_limit, gas_price=tx.gas_price, chain_id=tx.chain_id, tx_type=tx.tx_type,
     )
-    tx.signature = sign_transaction(tx.tx_id, system_wallet["secret_key"])
+    tx.signature = sign_transaction(tx.tx_id, system_wallet)
     ok, msg = chain.submit_transaction(tx)
     print(f"[QCHAIN] minter pool fund queued={ok} {msg}")

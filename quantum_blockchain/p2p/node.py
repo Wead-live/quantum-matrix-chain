@@ -45,6 +45,7 @@ class P2PNode:
         self.identity_address = ""
         self.identity_public_key = ""
         self.identity_secret_key = ""
+        self.identity_algorithm = ""
         self.identity_role = "writer"
         self.require_handshake = os.getenv("QCHAIN_P2P_REQUIRE_HANDSHAKE", "1") != "0"
 
@@ -52,6 +53,7 @@ class P2PNode:
         self.identity_address = str(wallet.get("address", "")).strip().lower()
         self.identity_public_key = str(wallet.get("public_key", "")).strip()
         self.identity_secret_key = str(wallet.get("secret_key", "")).strip()
+        self.identity_algorithm = str(wallet.get("algorithm", "")).strip().lower()
         self.identity_role = str(role or "writer")
 
     def _signed_handshake_payload(self, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -65,6 +67,7 @@ class P2PNode:
             address=self.identity_address,
             public_key=self.identity_public_key,
             secret_key=self.identity_secret_key,
+            algorithm=self.identity_algorithm or None,
             extra=extra,
         )
 
@@ -77,7 +80,15 @@ class P2PNode:
         if self._running:
             return
         self._running = True
-        self._server = await websockets.serve(self._handle_inbound, self.host, self.port)
+        self._server = await websockets.serve(
+            self._handle_inbound,
+            self.host,
+            self.port,
+            max_size=262144,
+            open_timeout=10,
+            ping_interval=20,
+            ping_timeout=20,
+        )
         await self._connect_bootstrap()
         self._maintenance_task = asyncio.create_task(self._maintenance_loop())
 
@@ -149,7 +160,6 @@ class P2PNode:
             return
         peer = Peer(address=peer_address, websocket=websocket)
         self.peers[peer_address] = peer
-        db.save_peer(peer_address)
         await self._read_loop(peer)
 
     async def _read_loop(self, peer: Peer) -> None:
