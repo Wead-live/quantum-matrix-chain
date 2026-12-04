@@ -1,0 +1,20 @@
+FROM python:3.12-slim
+
+WORKDIR /opt/qmc-voter
+COPY requirements-voter.txt ./
+RUN pip install --no-cache-dir -r requirements-voter.txt
+
+COPY run_qchain_voter.py ./
+COPY quantum_blockchain ./quantum_blockchain
+COPY quantum_chain ./quantum_chain
+COPY docs ./docs
+
+ENV QCHAIN_ID=7771
+ENV QCHAIN_NETWORK_NAME=mainnet
+ENV QCHAIN_PRODUCER_ENABLED=0
+ENV QCHAIN_ENABLE_P2P=0
+ENV QCHAIN_P2P_BOOTSTRAP=wss://wead.live/p2p
+ENV QCHAIN_VERIFY_HEAD_URL=https://wead.live/api/qchain/block/latest
+
+EXPOSE 9911
+CMD ["python3", "run_qchain_voter.py"]

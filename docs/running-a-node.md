@@ -1,0 +1,35 @@
+# Running a QMC Validator / Voter Node
+
+The QMC node pack runs an external **crypto-agile PQC voter** supporting NIST FIPS 204 (`ML-DSA-44/65/87`), pure hash-based NIST FIPS 205 (`SLH-DSA-SHA2-128s` / `128f`), and hybrid `DUAL-PQC` (`dual-s` / `dual`).
+
+> **Honesty note:** Mainnet consensus currently runs on WeAD validators (`non_wead_operators: 0`, one open external seat). Installing this pack connects your node over `wss://wead.live/p2p` (Mainnet `7771`) or `wss://wead.live/p2p-testnet` (Testnet `7772`); validator activation requires staking `10,000 QWD` and operator approval (`POST /api/qchain/operators/apply`).
+
+## 1. Unpack
+```bash
+tar -xzf qmc-node-pack.tgz
+cd qmc-node-pack
+```
+
+## 2. Generate a Post-Quantum Validator Key (`dual-s` recommended)
+```bash
+python3 -m venv venv && source venv/bin/activate
+pip install -r requirements-voter.txt
+python3 run_qchain_voter.py --init-key --suite dual-s --out ./voter_wallet.json
+```
+
+## 3a. Run via Docker (1 command)
+```bash
+docker build -f Dockerfile.voter -t qmc-voter .
+docker run -d --name qmc-voter --restart unless-stopped \
+  -v $(pwd)/voter_wallet.json:/opt/qmc-voter/voter_wallet.json:ro \
+  -e QCHAIN_VOTER_WALLET_FILE=/opt/qmc-voter/voter_wallet.json \
+  -e QCHAIN_P2P_BOOTSTRAP=wss://wead.live/p2p-testnet \
+  -e QCHAIN_VERIFY_HEAD_URL=https://wead.live/api/qchain-testnet/block/latest \
+  -e QCHAIN_ID=7772 -e QCHAIN_NETWORK_NAME=testnet \
+  qmc-voter
+```
+
+For **Mainnet (7771)**, set:
+- `QCHAIN_P2P_BOOTSTRAP=wss://wead.live/p2p`
+- `QCHAIN_VERIFY_HEAD_URL=https://wead.live/api/qchain/block/latest`
+- `QCHAIN_ID=7771` / `QCHAIN_NETWORK_NAME=mainnet`

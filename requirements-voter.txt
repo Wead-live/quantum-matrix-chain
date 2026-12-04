@@ -1,0 +1,5 @@
+flask>=3.0.0
+websockets>=12.0
+pqcrypto>=0.3.4
+SLH-DSA==0.2.5
+numpy>=1.26.0
