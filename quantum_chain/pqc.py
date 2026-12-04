@@ -1,4 +1,4 @@
-"""Post-quantum signatures: 5 NIST standards (FIPS 204 ML-DSA + FIPS 205 SLH-DSA) + 2 DUAL-PQC hybrids (no HMAC demo; optional legacy Falcon-512 is not part of the 7 active suites)."""
+"""Post-quantum signatures: 5 NIST standards (FIPS 204 ML-DSA + FIPS 205 SLH-DSA) + 2 fail-closed DUAL-PQC hybrids (no HMAC demo)."""
 from __future__ import annotations
 
 import base64
@@ -6,11 +6,9 @@ import time
 from typing import Dict, Optional
 
 _HAS_PQCRYPTO = True
-_HAS_FALCON = True
 _dilithium = None
 _ml_dsa_65 = None
 _ml_dsa_87 = None
-_falcon = None
 try:
     try:
         from pqcrypto.sign import ml_dsa_44 as _dilithium  # type: ignore
@@ -20,11 +18,6 @@ try:
     from pqcrypto.sign import ml_dsa_87 as _ml_dsa_87  # type: ignore
 except Exception:  # pragma: no cover
     _HAS_PQCRYPTO = False
-
-try:
-    from pqcrypto.sign import falcon_512 as _falcon  # type: ignore
-except Exception:  # pragma: no cover
-    _HAS_FALCON = False
 
 _HAS_SLH = True
 _slhdsa = None
@@ -74,7 +67,6 @@ _ALIASES = {
     "dual": "dual",
     "dual-pqc": "dual",
     "hybrid": "dual",
-    "falcon": "falcon",
 }
 
 MLDSA44_PK_LEN = 1312
@@ -148,14 +140,10 @@ def _b64_decode(data: str) -> bytes:
 def _resolve_algorithm(algorithm: str) -> str:
     raw = (algorithm or "dilithium").strip().lower()
     if raw == "demo":
-        raise ValueError("demo/HMAC mode is disabled. Use NIST ML-DSA, SLH-DSA, DUAL, or Falcon.")
+        raise ValueError("demo/HMAC mode is disabled. Use NIST ML-DSA, SLH-DSA, or DUAL-PQC.")
     algo = _ALIASES.get(raw)
     if not algo:
         raise ValueError(f"Unsupported algorithm: {algorithm}")
-    if algo == "falcon" and not _HAS_FALCON:
-        raise RuntimeError(
-            "falcon_512 is not installed in this pqcrypto build; use ML-DSA-44/65/87, SLH-DSA-128s/128f, dual-s, or dual."
-        )
     if algo in ("dilithium", "ml-dsa-65", "ml-dsa-87", "dual", "dual-s") and not _HAS_PQCRYPTO:
         raise RuntimeError("pqcrypto is required. HMAC fallback is not allowed.")
     if algo in ("slh-dsa", "slh-dsa-128s", "dual", "dual-s") and not _HAS_SLH:
@@ -201,10 +189,7 @@ def detect_algorithm_from_pk_sig_len(pk_len: int, sig_len: int) -> Optional[str]
 
 def generate_keypair(algorithm: str = "dilithium") -> Dict[str, object]:
     algo = _resolve_algorithm(algorithm)
-    if algo == "falcon":
-        public_key, secret_key = _pq_keygen(_falcon)
-        provider = "pqcrypto"
-    elif algo == "ml-dsa-65":
+    if algo == "ml-dsa-65":
         public_key, secret_key = _pq_keygen(_ml_dsa_65)
         provider = "pqcrypto"
     elif algo == "ml-dsa-87":
@@ -250,10 +235,7 @@ def sign_message(message: str, secret_key_b64: str, algorithm: str = "dilithium"
     message_bytes = message.encode("utf-8")
     secret_key = _b64_decode(secret_key_b64)
 
-    if algo == "falcon":
-        signature = _falcon.sign(secret_key, message_bytes)  # type: ignore[union-attr]
-        provider = "pqcrypto"
-    elif algo == "ml-dsa-65":
+    if algo == "ml-dsa-65":
         signature = _ml_dsa_65.sign(secret_key, message_bytes)  # type: ignore[union-attr]
         provider = "pqcrypto"
     elif algo == "ml-dsa-87":
@@ -308,9 +290,7 @@ def verify_signature(
     valid = False
     provider = "pqcrypto"
     try:
-        if algo == "falcon":
-            valid = _pq_verify(_falcon, public_key, message_bytes, signature)
-        elif algo == "ml-dsa-65":
+        if algo == "ml-dsa-65":
             valid = _pq_verify(_ml_dsa_65, public_key, message_bytes, signature)
         elif algo == "ml-dsa-87":
             valid = _pq_verify(_ml_dsa_87, public_key, message_bytes, signature)

@@ -46,6 +46,8 @@ ALL_SEVEN_SUITES = (
 def test_pqc_keygen_sign_verify_all_seven_suites(suite: str) -> None:
     """Every supported suite must keygen, derive 40-hex address, sign, verify, and reject tampering."""
     assert "falcon" not in SUPPORTED_ALGORITHMS
+    with pytest.raises(ValueError, match="Unsupported algorithm"):
+        generate_keypair("falcon")
     wallet = create_wallet(algorithm=suite)
     assert wallet["algorithm"] == suite
     assert len(wallet["address"]) == 40
