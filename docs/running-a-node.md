@@ -4,9 +4,10 @@ The QMC node pack runs an external **crypto-agile PQC voter** supporting NIST FI
 
 > **Honesty note:** Mainnet consensus currently runs on WeAD validators (`non_wead_operators: 0`, one open external seat). Installing this pack connects your node over `wss://wead.live/p2p` (Mainnet `7771`) or `wss://wead.live/p2p-testnet` (Testnet `7772`); validator activation requires staking `10,000 QWD` and operator approval (`POST /api/qchain/operators/apply`).
 
-## 1. Unpack
+## 1. Download & Unpack
 ```bash
-tar -xzf qmc-node-pack.tgz
+curl -sSL -o qmc-node-pack.tgz https://wead.live/api/qchain/node-pack.tgz
+mkdir -p qmc-node-pack && tar -xzf qmc-node-pack.tgz -C qmc-node-pack
 cd qmc-node-pack
 ```
 

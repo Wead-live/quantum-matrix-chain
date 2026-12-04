@@ -5,6 +5,12 @@ COPY requirements-voter.txt ./
 RUN pip install --no-cache-dir -r requirements-voter.txt
 
 COPY run_qchain_voter.py ./
+COPY riemann_spectral.py ./
+COPY spectral_extract.py ./
+COPY spectral_epochs.py ./
+COPY spectral_windows.py ./
+COPY qsm_header.py ./
+COPY quantum_provenance.py ./
 COPY quantum_blockchain ./quantum_blockchain
 COPY quantum_chain ./quantum_chain
 COPY docs ./docs

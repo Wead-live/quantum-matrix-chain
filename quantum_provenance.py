@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-DATA_DIR = Path(os.getenv("QMC_DATA_DIR", "./data"))
+DATA_DIR = Path(os.getenv("QMC_DATA_DIR", str(Path(__file__).resolve().parent / "data")))
 KEY_PATH = DATA_DIR / "qmc_provenance_key.json"
 HW_EPOCH_PATH = DATA_DIR / "qmc_hardware_epochs.json"
 

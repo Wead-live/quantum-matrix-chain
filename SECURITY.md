@@ -13,7 +13,7 @@
 We publish current protocol boundaries openly rather than hiding early-stage limitations:
 
 - **Code Audit Status:** Self-audited and published here in open source for independent cryptographic and engineering review. **No paid third-party external audit has been completed yet** — a formal independent audit is planned prior to deploying `quantum_blockchain/contracts/QWDQuantumVault.sol` on Soneium.
-- **Validator Set Honesty:** Mainnet (`7771`) currently runs 4 WeAD-operated validator nodes (quorum 3, `non_wead_operators: 0`). External operators are invited to run independent multi-PQC validators using `Dockerfile.voter` and `run_qchain_voter.py`.
+- **Validator Set & Supply Honesty:** Mainnet (`7771`) currently runs 4 WeAD-operated validator nodes (quorum 3, `non_wead_operators: 0`), and primary WeAD genesis validator `57bdc478…e089` holds ~99.98% (`~8.099B`) of the fixed 8.1B QWD supply as unallocated genesis/treasury reserve pending public distribution. External operators are invited to run independent multi-PQC validators using `Dockerfile.voter` and `run_qchain_voter.py`.
 - **Spectral Execution (`hardware_poq: false`):** Live 30-second blocks run deterministic CPU spectral verification (`spectral-cpu`; legacy header tag `quantum-sim`) so external QPU queues never stall L1 finality. `hardware_poq` remains `false` unless an audited hardware epoch is anchored.
 - **Soneium Bridge Boundary:** Native `QWD` on QMC (`7771`) is post-quantum protected today. Wrapped `QWD` on Soneium (Chain ID `1868`) operates as standard EVM `secp256k1` liquidity until `QWDQuantumVault.sol` completes third-party audit and deployment.
 

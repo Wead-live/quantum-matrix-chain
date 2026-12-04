@@ -6,6 +6,7 @@ import time
 from typing import Dict, Optional
 
 _HAS_PQCRYPTO = True
+_HAS_FALCON = True
 _dilithium = None
 _ml_dsa_65 = None
 _ml_dsa_87 = None
@@ -17,9 +18,13 @@ try:
         from pqcrypto.sign import dilithium2 as _dilithium  # type: ignore
     from pqcrypto.sign import ml_dsa_65 as _ml_dsa_65  # type: ignore
     from pqcrypto.sign import ml_dsa_87 as _ml_dsa_87  # type: ignore
-    from pqcrypto.sign import falcon_512 as _falcon  # type: ignore
 except Exception:  # pragma: no cover
     _HAS_PQCRYPTO = False
+
+try:
+    from pqcrypto.sign import falcon_512 as _falcon  # type: ignore
+except Exception:  # pragma: no cover
+    _HAS_FALCON = False
 
 _HAS_SLH = True
 _slhdsa = None
@@ -110,11 +115,26 @@ EXPECTED_PK_BYTES_BY_ALGO = {
 }
 
 
+def _pq_keygen(mod):
+    fn = getattr(mod, "generate_keypair", None) or getattr(mod, "keygen", None)
+    if fn is None:
+        raise RuntimeError(f"Unsupported pqcrypto module API: {mod}")
+    return fn()
+
+
 def _pq_verify(mod, public_key: bytes, message_bytes: bytes, signature: bytes) -> bool:
+    """Verify PQC signature across both pqcrypto 0.3.x (returns bool) and 1.0.0 (None / raises)."""
     try:
         result = mod.verify(public_key, message_bytes, signature)
     except TypeError:
-        result = mod.verify(signature, message_bytes, public_key)
+        try:
+            result = mod.verify(signature, message_bytes, public_key)
+        except Exception:
+            return False
+    except Exception:
+        return False
+    if hasattr(mod, "keygen") and not hasattr(mod, "generate_keypair"):
+        return result is None or result is True
     return result is True
 
 
@@ -133,7 +153,11 @@ def _resolve_algorithm(algorithm: str) -> str:
     algo = _ALIASES.get(raw)
     if not algo:
         raise ValueError(f"Unsupported algorithm: {algorithm}")
-    if algo in ("dilithium", "ml-dsa-65", "ml-dsa-87", "falcon", "dual", "dual-s") and not _HAS_PQCRYPTO:
+    if algo == "falcon" and not _HAS_FALCON:
+        raise RuntimeError(
+            "falcon_512 is not installed in this pqcrypto build; use ML-DSA-44/65/87, SLH-DSA-128s/128f, dual-s, or dual."
+        )
+    if algo in ("dilithium", "ml-dsa-65", "ml-dsa-87", "dual", "dual-s") and not _HAS_PQCRYPTO:
         raise RuntimeError("pqcrypto is required. HMAC fallback is not allowed.")
     if algo in ("slh-dsa", "slh-dsa-128s", "dual", "dual-s") and not _HAS_SLH:
         raise RuntimeError("slhdsa (FIPS 205) is required for hash-based/dual signatures.")
@@ -179,13 +203,13 @@ def detect_algorithm_from_pk_sig_len(pk_len: int, sig_len: int) -> Optional[str]
 def generate_keypair(algorithm: str = "dilithium") -> Dict[str, object]:
     algo = _resolve_algorithm(algorithm)
     if algo == "falcon":
-        public_key, secret_key = _falcon.generate_keypair()  # type: ignore[union-attr]
+        public_key, secret_key = _pq_keygen(_falcon)
         provider = "pqcrypto"
     elif algo == "ml-dsa-65":
-        public_key, secret_key = _ml_dsa_65.generate_keypair()  # type: ignore[union-attr]
+        public_key, secret_key = _pq_keygen(_ml_dsa_65)
         provider = "pqcrypto"
     elif algo == "ml-dsa-87":
-        public_key, secret_key = _ml_dsa_87.generate_keypair()  # type: ignore[union-attr]
+        public_key, secret_key = _pq_keygen(_ml_dsa_87)
         provider = "pqcrypto"
     elif algo == "slh-dsa-128s":
         kp = _slhdsa.KeyPair.gen(_slh_sha2_128s)  # type: ignore[union-attr]
@@ -198,19 +222,19 @@ def generate_keypair(algorithm: str = "dilithium") -> Dict[str, object]:
         secret_key = kp.sec.digest()
         provider = "slhdsa-fips205"
     elif algo == "dual-s":
-        pk1, sk1 = _dilithium.generate_keypair()  # type: ignore[union-attr]
+        pk1, sk1 = _pq_keygen(_dilithium)
         kp2 = _slhdsa.KeyPair.gen(_slh_sha2_128s)  # type: ignore[union-attr]
         public_key = pk1 + kp2.pub.digest()
         secret_key = sk1 + kp2.sec.digest()
         provider = "pqcrypto+slhdsa-fips205"
     elif algo == "dual":
-        pk1, sk1 = _dilithium.generate_keypair()  # type: ignore[union-attr]
+        pk1, sk1 = _pq_keygen(_dilithium)
         kp2 = _slhdsa.KeyPair.gen(_slh_sha2_128f)  # type: ignore[union-attr]
         public_key = pk1 + kp2.pub.digest()
         secret_key = sk1 + kp2.sec.digest()
         provider = "pqcrypto+slhdsa-fips205"
     else:
-        public_key, secret_key = _dilithium.generate_keypair()  # type: ignore[union-attr]
+        public_key, secret_key = _pq_keygen(_dilithium)
         provider = "pqcrypto"
 
     return {

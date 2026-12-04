@@ -1,0 +1,273 @@
+"""Automated verification suite for Quantum Matrix Chain (QMC)."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from quantum_chain.pqc import (  # noqa: E402
+    EXPECTED_PK_BYTES_BY_ALGO,
+    EXPECTED_SIG_BYTES_BY_ALGO,
+    generate_keypair,
+    sign_message,
+    verify_signature,
+)
+from quantum_blockchain.consensus import generate_quantum_proof, verify_quantum_proof  # noqa: E402
+from quantum_blockchain.fees import calculate_fee  # noqa: E402
+from quantum_blockchain.models import Block, Transaction  # noqa: E402
+from quantum_blockchain.wallet import address_from_public_key, create_wallet  # noqa: E402
+import qsm_header  # noqa: E402
+import riemann_spectral  # noqa: E402
+import spectral_epochs  # noqa: E402
+import spectral_extract  # noqa: E402
+
+
+ALL_SEVEN_SUITES = (
+    "dilithium",
+    "ml-dsa-65",
+    "ml-dsa-87",
+    "slh-dsa-128s",
+    "slh-dsa",
+    "dual-s",
+    "dual",
+)
+
+
+@pytest.mark.parametrize("suite", ALL_SEVEN_SUITES)
+def test_pqc_keygen_sign_verify_all_seven_suites(suite: str) -> None:
+    """Every supported suite must keygen, derive 40-hex address, sign, verify, and reject tampering."""
+    wallet = create_wallet(algorithm=suite)
+    assert wallet["algorithm"] == suite
+    assert len(wallet["address"]) == 40
+    assert address_from_public_key(wallet["public_key"]) == wallet["address"]
+
+    import base64
+
+    pk_bytes = base64.b64decode(wallet["public_key"])
+    assert len(pk_bytes) == EXPECTED_PK_BYTES_BY_ALGO[suite]
+
+    msg = f"qmc-test-message-{suite}"
+    signed = sign_message(msg, wallet["secret_key"], algorithm=suite)
+    sig_bytes = base64.b64decode(signed["signature"])
+    assert len(sig_bytes) == EXPECTED_SIG_BYTES_BY_ALGO[suite]
+
+    res = verify_signature(msg, signed["signature"], wallet["public_key"], algorithm=suite)
+    assert res["valid"] is True
+
+    bad_msg = verify_signature(msg + "-tampered", signed["signature"], wallet["public_key"], algorithm=suite)
+    assert bad_msg["valid"] is False
+
+    other = generate_keypair(algorithm=suite)
+    wrong_key = verify_signature(msg, signed["signature"], other["public_key"], algorithm=suite)
+    assert wrong_key["valid"] is False
+
+
+def test_witness_anti_spam_fee_rules() -> None:
+    """Witnesses <= 4,000 B pay flat 0.001 QWD; larger witnesses pay 1e-6 QWD per extra byte."""
+    import base64
+
+    small_tx = Transaction(
+        tx_id="0" * 64,
+        sender="a" * 40,
+        recipient="b" * 40,
+        value=1.0,
+        data="",
+        timestamp=0.0,
+        nonce=0,
+        public_key=base64.b64encode(b"\x01" * 1312).decode("utf-8"),
+        signature=base64.b64encode(b"\x02" * 2420).decode("utf-8"),
+        tx_type="transfer",
+        chain_id=7771,
+    )
+    assert abs(calculate_fee(small_tx) - 0.001) < 1e-9
+
+    slh_tx = Transaction(
+        tx_id="0" * 64,
+        sender="a" * 40,
+        recipient="b" * 40,
+        value=1.0,
+        data="",
+        timestamp=0.0,
+        nonce=0,
+        public_key=base64.b64encode(b"\x01" * 32).decode("utf-8"),
+        signature=base64.b64encode(b"\x02" * 7856).decode("utf-8"),
+        tx_type="transfer",
+        chain_id=7771,
+    )
+    # 32 + 7856 = 7888 B -> 3888 excess bytes * 1e-6 = 0.003888 + 0.001 base = 0.004888 QWD
+    assert abs(calculate_fee(slh_tx) - 0.004888) < 1e-9
+
+
+def test_qsm_header_and_synthetic_post_485034_block_verification() -> None:
+    """Verify QSM 4x4 header self-check and full post-485034 deterministic spectral + header verification."""
+    sc = qsm_header.self_check()
+    assert sc["ok"] is True
+
+    wallet = create_wallet(algorithm="dilithium")
+    seed = "a1b2c3d4e5f60718293a4b5c6d7e8f90" * 2
+    proof = generate_quantum_proof(seed, shots=1000, use_hardware=False)
+    proof["qsm_header"] = qsm_header.attach_qsm_header(
+        height=500000,
+        merkle_root="1" * 64,
+        state_root="2" * 64,
+        previous_digest="0" * 64,
+        validators=[wallet["address"]],
+        spectral_bind=proof["spectral"]["qsm_bind"],
+        extract_bind=proof["extraction"]["qsm_bind"],
+        chain_id=7771,
+        secret_key=wallet["secret_key"],
+    )
+
+    ok, msg = verify_quantum_proof(seed, proof, height=500000)
+    assert ok is True, msg
+
+    blk = Block(
+        height=500000,
+        previous_hash="0" * 64,
+        timestamp=1700000000.0,
+        transactions=[],
+        validator=wallet["address"],
+        quantum_seed=seed,
+        quantum_proof=proof,
+        merkle_root="1" * 64,
+        state_root="2" * 64,
+    )
+    ok_h, msg_h = qsm_header.verify_qsm_header_on_block(
+        blk,
+        public_key=wallet["public_key"],
+        expected_validators=[wallet["address"]],
+        chain_id=7771,
+        previous_digest="0" * 64,
+    )
+    assert ok_h is True, msg_h
+
+    # Tamper proof bind -> verification must fail closed
+    tampered = json.loads(json.dumps(proof))
+    tampered["spectral"]["qsm_bind"] = "f" * 64
+    ok_bad, _ = verify_quantum_proof(seed, tampered, height=500000)
+    assert ok_bad is False
+
+
+def test_provenance_receipt_roundtrip_and_tamper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SLH-DSA-128s + GUE provenance receipts must verify cleanly and fail closed on tampering."""
+    monkeypatch.setenv("QMC_DATA_DIR", str(tmp_path))
+    import importlib
+    import quantum_provenance
+
+    importlib.reload(quantum_provenance)
+    payload = {"sample": "BRCA1", "score": 0.99}
+    receipt = quantum_provenance.build_provenance_receipt("qa-suite", "test-op", payload)
+    res = quantum_provenance.verify_provenance_receipt(receipt, payload=payload)
+    assert res["valid"] is True
+
+    bad_res = quantum_provenance.verify_provenance_receipt(receipt, payload={"sample": "BRCA2", "score": 0.99})
+    assert bad_res["valid"] is False
+
+
+def test_chain_module_imports_cleanly() -> None:
+    """Ensure QuantumChain and VM/Bridge modules all import with zero missing local modules."""
+    from quantum_blockchain.chain import QuantumChain  # noqa: F401
+    from quantum_blockchain.bridge import BridgeService  # noqa: F401
+    from quantum_blockchain.vm import QuantumVM  # noqa: F401
+
+
+@pytest.mark.parametrize("suite", ["dilithium", "slh-dsa-128s", "dual-s"])
+def test_voter_cli_init_key(tmp_path: Path, suite: str) -> None:
+    """run_qchain_voter.py --init-key must succeed without missing packages (e.g., requests)."""
+    out_file = tmp_path / f"voter_{suite}.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "run_qchain_voter.py"),
+            "--init-key",
+            "--suite",
+            suite,
+            "--out",
+            str(out_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"
+    data = json.loads(proc.stdout)
+    assert data["success"] is True
+    assert data["algorithm"] == suite
+    assert out_file.is_file()
+
+
+def test_live_mainnet_block_verification() -> None:
+    """Fetch a real Mainnet (7771) block and verify all cryptographic & spectral seals locally."""
+    if os.getenv("QMC_LIVE_TEST", "0") != "1":
+        pytest.skip("Set QMC_LIVE_TEST=1 to run live mainnet block verification")
+
+    import requests
+
+    latest_resp = requests.get("https://wead.live/api/qchain/block/latest", timeout=15)
+    latest_resp.raise_for_status()
+    block_dict = latest_resp.json()["block"]
+    height = int(block_dict["height"])
+    assert height >= 485034
+
+    # Verify spectral + GUE + C_s/K(t) extraction + QSM header presence + epoch labels
+    ok, msg = verify_quantum_proof(
+        block_dict["quantum_seed"],
+        block_dict["quantum_proof"],
+        height=height,
+    )
+    assert ok is True, f"Live block #{height} verify_quantum_proof failed: {msg}"
+
+    # Verify QSM 4x4 header matrix + ML-DSA-44 signature against the validator public key & previous block
+    prev_resp = requests.get(f"https://wead.live/api/qchain/block/{height - 1}", timeout=15)
+    prev_resp.raise_for_status()
+    prev_dict = prev_resp.json()["block"]
+
+    val_resp = requests.get("https://wead.live/api/qchain/validators", timeout=15)
+    val_resp.raise_for_status()
+    validators = val_resp.json()["validators"]
+    val_map = {str(v["address"]).lower(): str(v["public_key"]) for v in validators}
+
+    block_obj = Block(
+        height=height,
+        previous_hash=block_dict["previous_hash"],
+        timestamp=float(block_dict["timestamp"]),
+        transactions=[],
+        validator=block_dict["validator"],
+        quantum_seed=block_dict["quantum_seed"],
+        quantum_proof=block_dict["quantum_proof"],
+        signature=str(block_dict.get("signature", "")),
+        hash=str(block_dict.get("hash", "")),
+        gas_used=int(block_dict.get("gas_used", 0)),
+        merkle_root=str(block_dict.get("merkle_root", "")),
+        state_root=str(block_dict.get("state_root", "")),
+    )
+    prev_obj = Block(
+        height=int(prev_dict["height"]),
+        previous_hash=prev_dict["previous_hash"],
+        timestamp=float(prev_dict["timestamp"]),
+        transactions=[],
+        validator=prev_dict["validator"],
+        quantum_seed=prev_dict["quantum_seed"],
+        quantum_proof=prev_dict["quantum_proof"],
+        hash=str(prev_dict.get("hash", "")),
+    )
+
+    seal = block_dict["quantum_proof"]["qsm_header"]
+    expected_vals = seal.get("validators") or sorted(val_map.keys())
+    proposer_pk = val_map[str(block_dict["validator"]).lower()]
+    ok_h, msg_h = qsm_header.verify_qsm_header_on_block(
+        block_obj,
+        public_key=proposer_pk,
+        expected_validators=expected_vals,
+        chain_id=int(seal.get("chain_id", 7771)),
+        previous_digest=qsm_header.previous_digest_from_block(prev_obj),
+    )
+    assert ok_h is True, f"Live block #{height} QSM header failed: {msg_h}"
