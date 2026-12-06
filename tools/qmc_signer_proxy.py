@@ -63,6 +63,40 @@ def _parse_bytes(v: Any) -> bytes:
     return bytes.fromhex(s)
 
 
+def _normalize_tx_or_receipt(obj: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize Type 0x71/0x70 to 0x0 for Foundry/Alloy local JSON-RPC clients."""
+    t = str(obj.get("type") or "").lower()
+    if t in ("0x71", "0x70"):
+        obj = dict(obj)
+        obj["qmcType"] = t
+        obj["type"] = "0x0"
+    return obj
+
+
+def _normalize_eth_compat(method: str, res: Any) -> Any:
+    if not isinstance(res, dict) or "result" not in res:
+        return res
+    val = res["result"]
+    if method in ("eth_getTransactionReceipt", "eth_getTransactionByHash") and isinstance(val, dict):
+        res = dict(res)
+        res["result"] = _normalize_tx_or_receipt(val)
+    elif method == "eth_getBlockReceipts" and isinstance(val, list):
+        res = dict(res)
+        res["result"] = [_normalize_tx_or_receipt(x) if isinstance(x, dict) else x for x in val]
+    elif method in ("eth_getBlockByNumber", "eth_getBlockByHash") and isinstance(val, dict):
+        blk = dict(val)
+        if not blk.get("mixHash"):
+            blk["mixHash"] = "0x" + ("0" * 64)
+        if isinstance(blk.get("transactions"), list):
+            blk["transactions"] = [
+                _normalize_tx_or_receipt(tx) if isinstance(tx, dict) else tx
+                for tx in blk["transactions"]
+            ]
+        res = dict(res)
+        res["result"] = blk
+    return res
+
+
 class SignerState:
     def __init__(self, rpc_url: str, wallets: List[Dict[str, str]]) -> None:
         self.rpc_url = rpc_url
@@ -156,7 +190,7 @@ class SignerState:
                 return {"jsonrpc": "2.0", "id": req_id, "result": tx_hash}
 
             res = _rpc_post(self.rpc_url, item)
-            return res
+            return _normalize_eth_compat(method, res)
         except Exception as exc:
             return {
                 "jsonrpc": "2.0",

@@ -41,6 +41,7 @@ contract QMCMultisig {
         bytes calldata data,
         PqcSig[] calldata sigs
     ) external returns (bytes memory result) {
+        require(target != address(0), "QMCMultisig: zero target");
         uint256 execNonce = nonce;
         require(sigs.length >= threshold, "QMCMultisig: too few sigs");
         bytes32 digest = txDigest(target, value, data, execNonce);

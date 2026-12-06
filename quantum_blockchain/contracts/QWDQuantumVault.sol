@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity ^0.8.28;
 
 interface IERC20 {
     function transfer(address to, uint256 amount) external returns (bool);
@@ -24,18 +24,21 @@ interface IPQCVerifier {
  * @title QWDQuantumVault
  * @notice Post-quantum-gated bridge custody vault for wrapped QWD on EVM / Soneium.
  *         Replaces single-EOA secp256k1 custody with verifiable PQC proof checks,
- *         single-use nullifiers, and 48-hour timelocked PQC root upgrades.
- *         Status: Contract architecture ready for external audit & Soneium deployment.
+ *         single-use nullifiers, strict 40-hex recipient validation, monotonic lock nonces,
+ *         reentrancy protection, and 48-hour timelocked PQC root upgrades.
+ *         Status: Pre-audit hardened contract ready for external security audit.
  */
 contract QWDQuantumVault {
     IERC20 public immutable qwdToken;
-    IPQCVerifier public verifier;
-    address public guardian;
+    IPQCVerifier public immutable verifier;
+    address public immutable guardian;
 
     bytes32 public pqcRoot;
     bytes32 public pendingPqcRoot;
     uint256 public pendingRootUnlockTime;
     uint256 public constant TIMELOCK_DELAY = 48 hours;
+    uint256 public lockNonce;
+    uint256 private _locked = 1;
 
     mapping(bytes32 => bool) public usedNullifiers;
 
@@ -43,7 +46,8 @@ contract QWDQuantumVault {
         address indexed sender,
         uint256 amount,
         string qmcRecipient,
-        bytes32 indexed lockId
+        bytes32 indexed lockId,
+        uint256 indexed nonce
     );
     event ReleasedWithPQCProof(
         address indexed recipient,
@@ -52,11 +56,19 @@ contract QWDQuantumVault {
         bytes32 indexed nullifier
     );
     event PendingRootScheduled(bytes32 indexed nextRoot, uint256 unlockTime);
+    event PendingRootCancelled(bytes32 indexed cancelledRoot);
     event PqcRootUpdated(bytes32 indexed oldRoot, bytes32 indexed newRoot);
 
     modifier onlyGuardian() {
         require(msg.sender == guardian, "not guardian");
         _;
+    }
+
+    modifier nonReentrant() {
+        require(_locked == 1, "reentrant");
+        _locked = 2;
+        _;
+        _locked = 1;
     }
 
     constructor(address tokenAddress, address verifierAddress, bytes32 initialPqcRoot) {
@@ -69,15 +81,27 @@ contract QWDQuantumVault {
         guardian = msg.sender;
     }
 
-    function lockToQMC(uint256 amount, string calldata qmcRecipient) external {
+    function _isValidHex40(string calldata s) internal pure returns (bool) {
+        bytes calldata b = bytes(s);
+        if (b.length != 40) return false;
+        for (uint256 i = 0; i < 40; i++) {
+            bytes1 c = b[i];
+            bool ok = (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <= 0x46);
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    function lockToQMC(uint256 amount, string calldata qmcRecipient) external nonReentrant {
         require(amount > 0, "amount=0");
-        require(bytes(qmcRecipient).length == 40, "bad qmc address");
+        require(_isValidHex40(qmcRecipient), "bad qmc address");
+        uint256 nonce = lockNonce++;
+        bytes32 lockId = keccak256(
+            abi.encode(block.chainid, address(this), msg.sender, amount, qmcRecipient, nonce)
+        );
+        emit LockedToQMC(msg.sender, amount, qmcRecipient, lockId, nonce);
         bool ok = qwdToken.transferFrom(msg.sender, address(this), amount);
         require(ok, "transferFrom failed");
-        bytes32 lockId = keccak256(
-            abi.encodePacked(block.chainid, msg.sender, amount, qmcRecipient, block.timestamp)
-        );
-        emit LockedToQMC(msg.sender, amount, qmcRecipient, lockId);
     }
 
     function releaseWithPQCProof(
@@ -86,20 +110,20 @@ contract QWDQuantumVault {
         bytes32 qmcTxId,
         bytes32 nullifier,
         bytes calldata pqcProof
-    ) external {
+    ) external nonReentrant {
         require(to != address(0), "zero recipient");
         require(amount > 0, "amount=0");
         require(!usedNullifiers[nullifier], "nullifier used");
 
         bytes32 digest = keccak256(
-            abi.encodePacked(block.chainid, address(this), to, amount, qmcTxId, nullifier)
+            abi.encode(block.chainid, address(this), to, amount, qmcTxId, nullifier)
         );
         require(verifier.verifyPQCProof(digest, pqcRoot, pqcProof), "invalid pqc proof");
 
         usedNullifiers[nullifier] = true;
+        emit ReleasedWithPQCProof(to, amount, qmcTxId, nullifier);
         bool ok = qwdToken.transfer(to, amount);
         require(ok, "transfer failed");
-        emit ReleasedWithPQCProof(to, amount, qmcTxId, nullifier);
     }
 
     function schedulePqcRootUpdate(bytes32 nextRoot) external onlyGuardian {
@@ -107,6 +131,14 @@ contract QWDQuantumVault {
         pendingPqcRoot = nextRoot;
         pendingRootUnlockTime = block.timestamp + TIMELOCK_DELAY;
         emit PendingRootScheduled(nextRoot, pendingRootUnlockTime);
+    }
+
+    function cancelPqcRootUpdate() external onlyGuardian {
+        bytes32 cancelled = pendingPqcRoot;
+        require(cancelled != bytes32(0), "no pending root");
+        pendingPqcRoot = bytes32(0);
+        pendingRootUnlockTime = 0;
+        emit PendingRootCancelled(cancelled);
     }
 
     function executePqcRootUpdate() external {
