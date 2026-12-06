@@ -25,6 +25,12 @@ from quantum_blockchain.consensus import generate_quantum_proof, verify_quantum_
 from quantum_blockchain.fees import calculate_fee  # noqa: E402
 from quantum_blockchain.models import Block, Transaction  # noqa: E402
 from quantum_blockchain.wallet import address_from_public_key, create_wallet  # noqa: E402
+from sdk.qmc_evm_envelope import (  # noqa: E402
+    ZeroEccViolationError,
+    decode_pqc_evm_tx,
+    sign_pqc_evm_tx,
+    verify_pqc_evm_tx,
+)
 import qsm_header  # noqa: E402
 import riemann_spectral  # noqa: E402
 import spectral_epochs  # noqa: E402
@@ -309,3 +315,64 @@ def test_live_mainnet_block_verification() -> None:
         previous_digest=qsm_header.previous_digest_from_block(prev_obj),
     )
     assert ok_h is True, f"Live block #{height} QSM header failed: {msg_h}"
+
+
+@pytest.mark.parametrize("suite", ["dilithium", "slh-dsa-128s", "dual-s"])
+def test_type71_evm_envelope_roundtrip_and_zero_ecc_reject(suite: str) -> None:
+    """Type 0x71 PQC EVM envelopes verify across PQC suites and reject secp256k1 fail-closed."""
+    w = create_wallet(algorithm=suite)
+    raw = sign_pqc_evm_tx(
+        chain_id=7771,
+        nonce=7,
+        gas_price_wei=1_000_000_000,
+        gas_limit=250_000,
+        to_address="0x" + ("11" * 20),
+        value_wei=10**18,
+        data=b"\x06\x66\x1a\xbd",
+        algorithm=suite,
+        public_key_b64=w["public_key"],
+        secret_key_b64=w["secret_key"],
+    )
+    assert raw[0] == 0x71
+    dec = decode_pqc_evm_tx(raw)
+    assert dec.sender == w["address"]
+    ok, msg = verify_pqc_evm_tx(dec)
+    assert ok is True, msg
+
+    # Tampered last byte must fail verification
+    tampered = raw[:-1] + bytes([raw[-1] ^ 0xFF])
+    dec_bad = decode_pqc_evm_tx(tampered)
+    ok_bad, _ = verify_pqc_evm_tx(dec_bad)
+    assert ok_bad is False
+
+    # Classical EIP-1559 (0x02) or legacy secp256k1 envelopes must fail closed
+    with pytest.raises(ZeroEccViolationError):
+        decode_pqc_evm_tx(b"\x02\xc0")
+
+
+def test_live_evm_rpc_zero_ecc_enforcement() -> None:
+    """Verify live Mainnet (7771) and Testnet (7772) Zero-ECC EVM JSON-RPC endpoints."""
+    if os.getenv("QMC_LIVE_TEST", "0") != "1":
+        pytest.skip("Set QMC_LIVE_TEST=1 to run live EVM RPC checks")
+
+    import requests
+
+    for url, expected_cid_hex in [
+        ("https://wead.live/rpc", "0x1e5b"),
+        ("https://wead.live/rpc-testnet", "0x1e5c"),
+    ]:
+        batch = [
+            {"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []},
+            {"jsonrpc": "2.0", "id": 2, "method": "qmc_getEvmInfo", "params": []},
+            {"jsonrpc": "2.0", "id": 3, "method": "eth_sendRawTransaction", "params": ["0x02c0"]},
+        ]
+        r = requests.post(url, json=batch, timeout=15)
+        r.raise_for_status()
+        items = r.json()
+        assert len(items) == 3
+        assert items[0]["result"] == expected_cid_hex
+        info = items[1]["result"]
+        assert info["evm_active"] is True
+        assert info["zero_ecc_strict"] is True
+        assert info["ecrecover_disabled"] is True
+        assert items[2]["error"]["code"] == -32003

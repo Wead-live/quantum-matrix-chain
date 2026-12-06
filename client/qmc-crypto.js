@@ -198,8 +198,138 @@
     return (await _sha256hex(pk)).substring(0, 40);
   }
 
+  var EVM_TX_TYPE = 0x71;
+  var SUITE_IDS = {
+    "dilithium": 1,
+    "ml-dsa-65": 2,
+    "ml-dsa-87": 3,
+    "slh-dsa-128s": 4,
+    "slh-dsa": 5,
+    "dual-s": 6,
+    "dual": 7,
+  };
+
+  function _toHex(uint8) {
+    var out = "";
+    for (var i = 0; i < uint8.length; i++) out += uint8[i].toString(16).padStart(2, "0");
+    return out;
+  }
+
+  function _fromHex(hexStr) {
+    var clean = String(hexStr || "").trim().replace(/^0x/i, "");
+    if (!clean) return new Uint8Array(0);
+    if (clean.length % 2 === 1) clean = "0" + clean;
+    var out = new Uint8Array(clean.length / 2);
+    for (var i = 0; i < out.length; i++) {
+      out[i] = parseInt(clean.substr(i * 2, 2), 16);
+    }
+    return out;
+  }
+
+  function _concatMany(parts) {
+    var total = 0;
+    for (var i = 0; i < parts.length; i++) total += parts[i].length;
+    var out = new Uint8Array(total);
+    var offset = 0;
+    for (var j = 0; j < parts.length; j++) {
+      out.set(parts[j], offset);
+      offset += parts[j].length;
+    }
+    return out;
+  }
+
+  function _intToRlpBytes(val) {
+    var n = (typeof val === "bigint") ? val : BigInt(val || 0);
+    if (n < 0n) throw new Error("Negative integer in RLP");
+    if (n === 0n) return new Uint8Array(0);
+    var hx = n.toString(16);
+    if (hx.length % 2 === 1) hx = "0" + hx;
+    return _fromHex(hx);
+  }
+
+  function _rlpEncode(item) {
+    if (Array.isArray(item)) {
+      var encoded = [];
+      for (var i = 0; i < item.length; i++) encoded.push(_rlpEncode(item[i]));
+      var payload = _concatMany(encoded);
+      if (payload.length <= 55) {
+        return _concat(new Uint8Array([0xc0 + payload.length]), payload);
+      }
+      var lenB = _intToRlpBytes(payload.length);
+      return _concatMany([new Uint8Array([0xf7 + lenB.length]), lenB, payload]);
+    }
+    var bytes = item instanceof Uint8Array ? item : _fromHex(item);
+    if (bytes.length === 1 && bytes[0] < 0x80) return bytes;
+    if (bytes.length <= 55) {
+      return _concat(new Uint8Array([0x80 + bytes.length]), bytes);
+    }
+    var lenB2 = _intToRlpBytes(bytes.length);
+    return _concatMany([new Uint8Array([0xb7 + lenB2.length]), lenB2, bytes]);
+  }
+
+  async function encodeAndSignEvmTx(opts) {
+    var o = opts || {};
+    var algo = normalizeAlgo(o.algorithm || "dilithium");
+    var suiteId = SUITE_IDS[algo];
+    if (!suiteId) throw new Error("Unsupported PQC suite: " + algo);
+
+    var chainIdBytes = _intToRlpBytes(o.chainId);
+    var nonceBytes = _intToRlpBytes(o.nonce || 0);
+    var gasPriceBytes = _intToRlpBytes(o.gasPriceWei || 1000000000);
+    var gasLimitBytes = _intToRlpBytes(o.gasLimit || 200000);
+    var cleanTo = String(o.to || "").trim().replace(/^0x/i, "");
+    if (cleanTo && cleanTo.length !== 40) throw new Error("EVM 'to' address must be 20 bytes");
+    var toBytes = cleanTo ? _fromHex(cleanTo) : new Uint8Array(0);
+    var valueBytes = _intToRlpBytes(o.valueWei || 0);
+    var dataBytes = _fromHex(o.dataHex || o.data || "");
+    var suiteBytes = _intToRlpBytes(suiteId);
+
+    var unsignedRlp = _rlpEncode([
+      chainIdBytes,
+      nonceBytes,
+      gasPriceBytes,
+      gasLimitBytes,
+      toBytes,
+      valueBytes,
+      dataBytes,
+      suiteBytes,
+    ]);
+    var domain = new TextEncoder().encode("QMC_EVM_TX_V1");
+    var preimage = _concatMany([domain, new Uint8Array([EVM_TX_TYPE]), unsignedRlp]);
+    var sigHashHex = await _sha256hex(preimage);
+
+    var sigB64 = signLocally(sigHashHex, o.secretKeyB64, algo);
+    var pkBytes = _fromB64(o.publicKeyB64);
+    var sigBytes = _fromB64(sigB64);
+
+    var fullRlp = _rlpEncode([
+      chainIdBytes,
+      nonceBytes,
+      gasPriceBytes,
+      gasLimitBytes,
+      toBytes,
+      valueBytes,
+      dataBytes,
+      suiteBytes,
+      pkBytes,
+      sigBytes,
+    ]);
+    var rawBytes = _concat(new Uint8Array([EVM_TX_TYPE]), fullRlp);
+    var txHash = "0x" + (await _sha256hex(rawBytes));
+    var sender = "0x" + (await addressFromPublicKey(o.publicKeyB64));
+    return {
+      rawTx: "0x" + _toHex(rawBytes),
+      txHash: txHash,
+      suiteId: suiteId,
+      algorithm: algo,
+      sender: sender,
+    };
+  }
+
   root.QMCCrypto = {
     SUPPORTED_SUITES: ["dilithium", "ml-dsa-65", "ml-dsa-87", "slh-dsa-128s", "slh-dsa", "dual-s", "dual"],
+    SUITE_IDS: SUITE_IDS,
+    EVM_TX_TYPE: EVM_TX_TYPE,
     normalizeAlgo: normalizeAlgo,
     detectAlgorithm: detectAlgorithm,
     generateKeypair: generateKeypair,
@@ -207,6 +337,10 @@
     verifyLocally: verifyLocally,
     computeTxId: computeTxId,
     addressFromPublicKey: addressFromPublicKey,
+    encodeAndSignEvmTx: encodeAndSignEvmTx,
+    _rlpEncode: _rlpEncode,
+    _toHex: _toHex,
+    _fromHex: _fromHex,
     _toB64: _toB64,
     _fromB64: _fromB64,
   };

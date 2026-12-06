@@ -1,7 +1,15 @@
 Quantum Matrix Chain (QMC)
 Copyright 2026 WeAD Ecosystem (JNK Solutions LLC)
 
-This product includes software developed by WeAD Ecosystem (https://wead.live).
+This repository publishes the Open-Source Post-Quantum Verifier, External Voter Kit,
+Browser Signing Library (client/qmc-crypto.js), EIP-2718 Type 0x71 EVM Envelope SDK,
+Local Signer Proxy, and Solidity Precompile Interfaces under Apache License 2.0.
+
+PROPRIETARY ENGINE & APPLICATION BOUNDARY:
+The QMC production Zero-ECC revm execution engine bindings, internal validator
+orchestration, bridge custody infrastructure, and WeAD Ecosystem platform services
+remain proprietary intellectual property of JNK Solutions LLC / WeAD Ecosystem and
+are not licensed or distributed under this repository.
 
 TRADEMARK & BRAND NOTICE:
 In accordance with Section 6 of the Apache License, Version 2.0, the License

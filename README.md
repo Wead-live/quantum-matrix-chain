@@ -1,10 +1,13 @@
-# Quantum Matrix Chain (QMC) — Public Post-Quantum Verifier & Node Pack
+# Quantum Matrix Chain (QMC) — Public Zero-ECC EVM SDK & Verifier
 
-**Zero-ECC Layer 1 post-quantum verifier, 7-suite (`5 NIST FIPS 204/205 + 2 DUAL-PQC` hybrid) consensus node, client-side browser signer, provenance receipt verifier, and staged Soneium vault contract.**
+**Zero-ECC Post-Quantum EVM (`Solidity 0.8.x` + `eth_*` JSON-RPC 2.0 + Type `0x71` 7-suite PQC envelope + `0x0771–0x0773` native PQC precompiles), 7-suite consensus verifier, client-side browser signer, provenance receipt verifier, and staged Soneium vault contract.**
 
-- **Live Explorer & Security Scorecard:** https://wead.live/quantum-blockchain
+> **Open-Core / IP Boundary Notice:** This repository publishes QMC's open-source verifier, external voter kit, client signing library (`client/qmc-crypto.js`), EIP-2718 Type `0x71` EVM SDK, local signer proxy (`tools/qmc_signer_proxy.py`), and Solidity precompile interfaces (`contracts/evm/`). QMC's production Rust `revm` execution engine bindings, internal validator orchestration, bridge custody services, and WeAD Ecosystem applications remain proprietary IP of JNK Solutions LLC / WeAD Ecosystem (see [NOTICE](NOTICE)).
+
+- **Live Explorer, EVM Studio & Security Scorecard:** https://wead.live/quantum-blockchain
 - **60-Second Testnet Web Wallet (10,000 QWD Faucet):** https://wead.live/qmc-wallet?network=testnet
-- **Docs & Developer Portal:** https://wead.live/qmc-docs | https://wead.live/qmc-developers
+- **Docs & Developer Portal:** https://wead.live/qmc-docs | https://wead.live/qmc-developers#evm
+- **Solidity / Foundry / Hardhat Quickstart:** [docs/evm-quickstart.md](docs/evm-quickstart.md)
 - **White Paper & Security Policy:** https://wead.live/qmc-white-paper | https://wead.live/security#qmc-pqc
 
 ---
@@ -41,6 +44,7 @@ We track protocol maturity publicly in code and on the Explorer Scorecard:
 | Dimension | Current State | Link / Verification |
 | --- | --- | --- |
 | **L1 Spend Signatures** | All 7 FIPS 204/205 + `DUAL-PQC` suites live on Mainnet (`7771`) & Testnet (`7772`) | `quantum_chain/pqc.py`, `client/qmc-crypto.js`, `quantum_blockchain/fees.py` |
+| **Zero-ECC EVM & Solidity** | Live Cancun EVM with `eth_*` JSON-RPC (`15M` gas limit); `0x01 ecrecover` + classical `secp256k1` raw TXs disabled fail-closed (`-32003`); PQC precompiles `0x0771–0x0773` | [docs/evm-quickstart.md](docs/evm-quickstart.md), `sdk/qmc_evm_envelope.py`, `contracts/evm/` |
 | **Code Audit** | Self-audited open source for community review; formal third-party audit planned before `QWDQuantumVault.sol` deployment | See `SECURITY.md` |
 | **Genesis / Treasury Reserve** | ~99.98% (~8.099B) of the fixed 8.1B QWD supply is currently held on primary WeAD genesis validator `57bdc478…e089` as unallocated genesis/treasury reserve pending public distribution | `https://wead.live/quantum-blockchain` |
 | **Validators** | 4 WeAD validator processes running (`non_wead_operators: 0`); external Docker voter kit open | `Dockerfile.voter`, `run_qchain_voter.py` |
@@ -53,7 +57,11 @@ We track protocol maturity publicly in code and on the Explorer Scorecard:
 
 ```text
 quantum-matrix-chain/
-├── client/qmc-crypto.js                      # In-browser 7-suite signer & verifier (@noble/post-quantum)
+├── client/qmc-crypto.js                      # In-browser 7-suite signer + Type 0x71 EVM RLP encoder
+├── sdk/qmc_evm_envelope.py                   # Standalone EIP-2718 Type 0x71 PQC EVM envelope SDK
+├── tools/qmc_signer_proxy.py                 # Local Zero-ECC JSON-RPC proxy for Foundry/Hardhat/Remix
+├── contracts/evm/                            # IQMCPrecompiles.sol (0x0771-0x0773), QMC20.sol, QMCMultisig.sol
+├── docs/evm-quickstart.md                    # Solidity / Foundry / Hardhat deployment guide
 ├── quantum_chain/pqc.py                      # Node-side 7-suite PQC engine (pqcrypto + SLH-DSA)
 ├── quantum_blockchain/
 │   ├── chain.py, consensus.py, producer.py   # Zero-ECC L1 state transition & multi-PQC quorum voting
