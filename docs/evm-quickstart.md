@@ -1,7 +1,7 @@
 # Deploying Solidity Contracts on QMC (Zero-ECC Post-Quantum EVM)
 
 Quantum Matrix Chain executes standard **Solidity 0.8.x (Cancun EVM)** smart contracts while enforcing strict **Zero-ECC** admission at Layer 1:
-- **Mainnet (`7771` / `0x1e5b`):** `https://wead.live/rpc`
+- **Mainnet (`7771` / `0x1e5b`):** `https://wead.live/rpc` · **Blockscout Explorer:** https://scan.wead.live
 - **Testnet (`7772` / `0x1e5c`):** `https://wead.live/rpc-testnet`
 - **Block Gas Limit:** `15,000,000`
 - **Address Mapping:** Every QMC PQC address (`SHA-256(public_key)[:40]`) is **20 bytes**, matching Solidity `address` (`0x...`) 1-to-1.
@@ -64,3 +64,16 @@ Or connect **Remix** (`External HTTP Provider` -> `http://127.0.0.1:8545`), **Ha
 | `0x0773` | `QSM_BIND_VERIFY` | Verifies deterministic QSM Riemann-GUE spectral commitment `(bytes32 seed, bytes32 expectedBind)` |
 
 See [`contracts/evm/QMC20.sol`](../contracts/evm/QMC20.sol) for an ERC-20 with gasless **Post-Quantum Permit (`permitPQC`)**, and [`contracts/evm/QMCMultisig.sol`](../contracts/evm/QMCMultisig.sol) for an M-of-N PQC threshold wallet.
+
+---
+
+## 4. Verify Contracts on Blockscout (`scan.wead.live`)
+
+Verify Solidity (98 `solc` versions), Vyper, or Sourcify source code on Blockscout Mainnet (`7771`) so users get interactive Read/Write Contract tabs:
+
+```bash
+forge verify-contract <DEPLOYED_CONTRACT_ADDRESS> \
+  contracts/evm/QMC20.sol:QMC20 \
+  --verifier blockscout \
+  --verifier-url https://scan.wead.live/api
+```
