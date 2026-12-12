@@ -170,15 +170,27 @@ class BlockProducer:
             if ok:
                 nonce += 1
 
+    def _build_vote_proposal(self, block: Block) -> Dict[str, object]:
+        return {
+            "hash": block.hash,
+            "height": int(block.height),
+            "previous_hash": block.previous_hash,
+            "chain_id": int(self.config.chain_id),
+            "validator": block.validator,
+            "validator_public_key": block.validator_public_key,
+            "timestamp": float(block.timestamp),
+            "merkle_root": block.merkle_root,
+            "state_root": block.state_root or "",
+            "total_fees": round(float(block.total_fees), 6),
+            "gas_used": int(block.gas_used),
+            "tx_count": int(block.tx_count),
+            "quantum_seed": block.quantum_seed,
+            "quantum_proof": block.quantum_proof,
+        }
+
     def _collect_votes(self, block: Block) -> List[Dict[str, str]]:
         payload = json.dumps(
-            {
-                "hash": block.hash,
-                "height": int(block.height),
-                "previous_hash": block.previous_hash,
-                "chain_id": int(self.config.chain_id),
-                "validator": block.validator,
-            },
+            self._build_vote_proposal(block),
             separators=(",", ":"),
         ).encode("utf-8")
         votes: List[Dict[str, str]] = []
@@ -197,13 +209,14 @@ class BlockProducer:
                 continue
             vote = data.get("vote") if isinstance(data, dict) else None
             if isinstance(vote, dict) and vote.get("signature"):
-                votes.append(
-                    {
-                        "address": str(vote.get("address", "")),
-                        "public_key": str(vote.get("public_key", "")),
-                        "signature": str(vote.get("signature", "")),
-                    }
-                )
+                entry = {
+                    "address": str(vote.get("address", "")),
+                    "public_key": str(vote.get("public_key", "")),
+                    "signature": str(vote.get("signature", "")),
+                }
+                if vote.get("algorithm"):
+                    entry["algorithm"] = str(vote.get("algorithm")).strip().lower()
+                votes.append(entry)
         return votes
 
     def _collect_p2p_votes(self, block: Block) -> List[Dict[str, str]]:
@@ -216,13 +229,7 @@ class BlockProducer:
                 return []
         except Exception:
             return []
-        proposal = {
-            "hash": block.hash,
-            "height": int(block.height),
-            "previous_hash": block.previous_hash,
-            "chain_id": int(self.config.chain_id),
-            "validator": block.validator,
-        }
+        proposal = self._build_vote_proposal(block)
         try:
             fut = asyncio.run_coroutine_threadsafe(
                 node.collect_proposal_votes(proposal, timeout=3.0),
@@ -235,13 +242,14 @@ class BlockProducer:
         votes: List[Dict[str, str]] = []
         for vote in raw or []:
             if isinstance(vote, dict) and vote.get("signature"):
-                votes.append(
-                    {
-                        "address": str(vote.get("address", "")),
-                        "public_key": str(vote.get("public_key", "")),
-                        "signature": str(vote.get("signature", "")),
-                    }
-                )
+                entry = {
+                    "address": str(vote.get("address", "")),
+                    "public_key": str(vote.get("public_key", "")),
+                    "signature": str(vote.get("signature", "")),
+                }
+                if vote.get("algorithm"):
+                    entry["algorithm"] = str(vote.get("algorithm")).strip().lower()
+                votes.append(entry)
         return votes
 
     def _produce_block(self) -> None:
@@ -310,6 +318,7 @@ class BlockProducer:
                 "address": self.system_wallet["address"],
                 "public_key": self.system_wallet["public_key"],
                 "signature": block.signature,
+                "algorithm": str(self.system_wallet.get("algorithm") or "dilithium").strip().lower(),
             }
         ]
         if quorum_mode:
@@ -320,13 +329,7 @@ class BlockProducer:
                     if loop.is_running():
                         p2p_fut = asyncio.run_coroutine_threadsafe(
                             self.p2p_node.collect_proposal_votes(
-                                {
-                                    "hash": block.hash,
-                                    "height": int(block.height),
-                                    "previous_hash": block.previous_hash,
-                                    "chain_id": int(self.config.chain_id),
-                                    "validator": block.validator,
-                                },
+                                self._build_vote_proposal(block),
                                 timeout=3.0,
                             ),
                             loop,
@@ -340,13 +343,14 @@ class BlockProducer:
                     raw = p2p_fut.result(timeout=6.0)
                     for vote in raw or []:
                         if isinstance(vote, dict) and vote.get("signature"):
-                            p2p_votes.append(
-                                {
-                                    "address": str(vote.get("address", "")),
-                                    "public_key": str(vote.get("public_key", "")),
-                                    "signature": str(vote.get("signature", "")),
-                                }
-                            )
+                            entry = {
+                                "address": str(vote.get("address", "")),
+                                "public_key": str(vote.get("public_key", "")),
+                                "signature": str(vote.get("signature", "")),
+                            }
+                            if vote.get("algorithm"):
+                                entry["algorithm"] = str(vote.get("algorithm")).strip().lower()
+                            p2p_votes.append(entry)
                 except Exception as exc:
                     print(f"[QCHAIN] p2p votes failed: {exc}")
             print(f"[QCHAIN] vote sources http={len(http_votes)} p2p={len(p2p_votes)}")

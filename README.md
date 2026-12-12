@@ -45,12 +45,12 @@ We track protocol maturity publicly in code and on the Explorer Scorecard:
 | Dimension | Current State | Link / Verification |
 | --- | --- | --- |
 | **L1 Spend Signatures** | All 7 FIPS 204/205 + `DUAL-PQC` suites live on Mainnet (`7771`) & Testnet (`7772`) | `quantum_chain/pqc.py`, `client/qmc-crypto.js`, `quantum_blockchain/fees.py` |
-| **Zero-ECC EVM & Solidity** | Live Cancun EVM with `eth_*` JSON-RPC (`15M` gas limit, `eth_getBlockReceipts`, Blockscout at [scan.wead.live](https://scan.wead.live)); `0x01 ecrecover` + classical `secp256k1` raw TXs disabled fail-closed (`-32003`); PQC precompiles `0x0771–0x0773` | [docs/evm-quickstart.md](docs/evm-quickstart.md), `sdk/qmc_evm_envelope.py`, `contracts/evm/` |
-| **Code Audit** | Self-audited open source for community review; formal third-party audit planned before `QWDQuantumVault.sol` deployment | See `SECURITY.md` |
+| **Zero-ECC EVM & Solidity** | Live Cancun EVM with `eth_*` JSON-RPC (`15M` gas limit, `eth_getBlockReceipts`, Blockscout at [scan.wead.live](https://scan.wead.live)); classical `secp256k1` raw TXs rejected (`-32003`); `0x01 ecrecover` + ECC precompiles revert fail-closed (internal `QMC_ZERO_ECC_DISABLED` -> `PrecompileError`); PQC precompiles `0x0771–0x0773` | [docs/evm-quickstart.md](docs/evm-quickstart.md), `sdk/qmc_evm_envelope.py`, `contracts/evm/` |
+| **Code Audit** | Internal review only (open-core); no third-party external audit yet — staged for independent review prior to building a concrete `IPQCVerifier` and deploying `QWDQuantumVault.sol` | See `SECURITY.md` |
 | **Genesis / Treasury Reserve** | ~99.98% (~8.099B) of the fixed 8.1B QWD supply is currently held on primary WeAD genesis validator `57bdc478…e089` as unallocated genesis/treasury reserve pending public distribution | `https://wead.live/quantum-blockchain` |
-| **Validators** | 4 WeAD validator processes running (`non_wead_operators: 0`); external Docker voter kit open | `Dockerfile.voter`, `run_qchain_voter.py` |
-| **Spectral Engine** | Deterministic CPU spectral checks (`spectral-cpu`, legacy block tag `quantum-sim`); **`hardware_poq: false`** | `riemann_spectral.py`, `https://wead.live/api/quantum/spectral/hardware-epoch` |
-| **Soneium Bridge** | Wrapped `QWD` on Soneium (`1868`) is classical EVM `secp256k1` liquidity until `QWDQuantumVault.sol` is audited & deployed | `quantum_blockchain/contracts/QWDQuantumVault.sol` |
+| **Validators & Consensus** | 4 WeAD validator processes currently running on one AWS host (3-of-4 multi-PQC quorum, P2P v2 anti-replay handshake, voter proposal seal verification; no leader rotation or fork choice yet; `non_wead_operators: 0`, 1 external seat reserved) | `Dockerfile.voter`, `run_qchain_voter.py`, `quantum_blockchain/p2p/auth.py` |
+| **Spectral Engine** | Deterministic CPU spectral checks (`spectral-cpu`, legacy block tag `quantum-sim`, KS verdict informational); **`hardware_poq: false`** | `riemann_spectral.py`, `https://wead.live/api/quantum/spectral/hardware-epoch` |
+| **Soneium Bridge** | Wrapped `QWD` on Soneium (`1868`) is classical EVM `secp256k1` liquidity; `QWDQuantumVault.sol` defines a pluggable `IPQCVerifier` interface (concrete on-chain verifier not yet built; unaudited & undeployed) | `quantum_blockchain/contracts/QWDQuantumVault.sol` |
 
 ---
 

@@ -57,8 +57,8 @@ Or connect **Remix** (`External HTTP Provider` -> `http://127.0.0.1:8545`), **Ha
 
 | Address | Precompile | Policy & Behavior |
 |---|---|---|
-| `0x01` | `ecrecover` | **Disabled fail-closed** (`QMC_ZERO_ECC_DISABLED`) |
-| `0x06`–`0x08`, `0x0a`–`0x11` | `BN254`, `KZG`, `BLS12-381` | **Disabled fail-closed** (Zero-ECC strict mode) |
+| `0x01` | `ecrecover` | **Disabled fail-closed** (internal `QMC_ZERO_ECC_DISABLED`; `revm` surfaces `execution reverted: PrecompileError`) |
+| `0x06`–`0x08`, `0x0a`–`0x11` | `BN254`, `KZG`, `BLS12-381` | **Disabled fail-closed** (internal `QMC_ZERO_ECC_DISABLED`; `revm` surfaces `PrecompileError`) |
 | `0x0771` | `PQC_VERIFY` | Verifies `abi.encode(uint8 suiteId, bytes32 msgHash, bytes pubKey, bytes sig)` across all 7 NIST suites |
 | `0x0772` | `QMC_ADDRESS_FROM_PK` | Derives `address(bytes20(sha256(pubKey)))` and validates NIST key length |
 | `0x0773` | `QSM_BIND_VERIFY` | Verifies deterministic QSM Riemann-GUE spectral commitment `(bytes32 seed, bytes32 expectedBind)` |

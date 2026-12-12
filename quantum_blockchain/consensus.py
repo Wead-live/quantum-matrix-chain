@@ -82,13 +82,15 @@ def normalize_votes(raw: Any) -> List[Dict[str, str]]:
     for item in raw:
         if not isinstance(item, dict):
             continue
-        votes.append(
-            {
-                "address": str(item.get("address", "")).strip(),
-                "public_key": str(item.get("public_key", "")).strip(),
-                "signature": str(item.get("signature", "")).strip(),
-            }
-        )
+        entry = {
+            "address": str(item.get("address", "")).strip(),
+            "public_key": str(item.get("public_key", "")).strip(),
+            "signature": str(item.get("signature", "")).strip(),
+        }
+        algo = str(item.get("algorithm", "") or "").strip().lower()
+        if algo:
+            entry["algorithm"] = algo
+        votes.append(entry)
     return votes
 
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Crypto-agile QMC voter. Signs proposals over HTTP /vote or WSS/WS P2P (FIPS 204 ML-DSA + FIPS 205 SLH-DSA).
+"""Minimal post-quantum quorum voter node (HTTP + P2P) for Quantum Matrix Chain.
 
-Optional QCHAIN_P2P_BOOTSTRAP connects as a WebSocket client to wss://wead.live/p2p (mainnet)
-or wss://wead.live/p2p-testnet (testnet). Supports --init-key --suite <suite> --out <path>
-to generate a new validator wallet locally.
+Supports all 7 QMC PQC suites (ML-DSA-44/65/87, SLH-DSA-128s/128f, DUAL-PQC)
+and verifies block hash integrity, deterministic spectral/extraction binds,
+and QSM header ML-DSA-44 signature before signing any vote.
 """
 
 from __future__ import annotations
@@ -20,18 +20,18 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-os.chdir(ROOT)
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-env_path = ROOT / ".env"
-if env_path.exists():
-    for line in env_path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
+env_file = ROOT / ".env"
+if env_file.exists():
+    for raw in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        k, _, v = line.partition("=")
-        k, v = k.strip(), v.strip().strip('"').strip("'")
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
         if k and k not in os.environ:
             os.environ[k] = v
 
@@ -76,15 +76,18 @@ os.environ.setdefault("QCHAIN_ENABLE_P2P", "0")
 
 P2P_BOOTSTRAP = os.environ.get("QCHAIN_P2P_BOOTSTRAP", "").strip()
 VERIFY_HEAD_URL = os.environ.get("QCHAIN_VERIFY_HEAD_URL", "").strip()
+REQUIRE_PROPOSAL_SEALS = os.environ.get("QCHAIN_VOTER_REQUIRE_SEALS", "1") != "0"
 if not VERIFY_HEAD_URL:
     os.environ.setdefault("QCHAIN_DB", str(ROOT / "quantum_chain_mainnet.db"))
 
 from flask import Flask, jsonify, request  # noqa: E402
 
 from quantum_blockchain.config import load_chain_config  # noqa: E402
-from quantum_blockchain.p2p.auth import build_handshake_payload  # noqa: E402
+from quantum_blockchain.consensus import verify_quantum_proof  # noqa: E402
+from quantum_blockchain.models import compute_block_hash  # noqa: E402
+from quantum_blockchain.p2p.auth import HS_VERSION, build_handshake_payload  # noqa: E402
 from quantum_blockchain.p2p.protocol import Message, MessageType  # noqa: E402
-from quantum_blockchain.wallet import sign_transaction  # noqa: E402
+from quantum_blockchain.wallet import address_from_public_key, sign_transaction  # noqa: E402
 
 db = None
 if not VERIFY_HEAD_URL:
@@ -114,22 +117,121 @@ app = Flask(__name__)
 NODE_ID = hashlib.sha256(f"voter:{ADDRESS}:{time.time()}".encode("utf-8")).hexdigest()[:24]
 
 
-def _chain_head():
+def _extract_qsm_digest(block_obj) -> str:
+    if block_obj is None:
+        return ""
+    proof = block_obj.get("quantum_proof") if isinstance(block_obj, dict) else getattr(block_obj, "quantum_proof", None)
+    if not isinstance(proof, dict):
+        return ""
+    qsm = proof.get("qsm_header")
+    if not isinstance(qsm, dict):
+        return ""
+    return str(qsm.get("digest") or "").strip().lower()
+
+
+def _chain_head_info():
     if db is not None:
         latest = db.get_latest_block()
         if latest is not None:
-            return int(latest.height), str(latest.hash).lower()
+            return int(latest.height), str(latest.hash).lower(), _extract_qsm_digest(latest)
     if not VERIFY_HEAD_URL:
-        return -1, ""
+        return -1, "", ""
     try:
         with urllib.request.urlopen(VERIFY_HEAD_URL, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8") or "{}")
         block = data.get("block") if isinstance(data, dict) else None
         if not isinstance(block, dict):
             block = data if isinstance(data, dict) else {}
-        return int(block.get("height", -1) or -1), str(block.get("hash", "")).strip().lower()
+        return (
+            int(block.get("height", -1) or -1),
+            str(block.get("hash", "")).strip().lower(),
+            _extract_qsm_digest(block),
+        )
     except Exception:
-        return -1, ""
+        return -1, "", ""
+
+
+def _chain_head():
+    h, bh, _ = _chain_head_info()
+    return h, bh
+
+
+def _verify_proposal_integrity(payload: dict, height: int, block_hash: str, previous_hash: str, prev_qsm_digest: str):
+    """Verify block hash recomputation, deterministic spectral/extraction binds, and QSM header signature."""
+    seed = str(payload.get("quantum_seed") or "").strip()
+    proof = payload.get("quantum_proof")
+    if not seed or not isinstance(proof, dict):
+        if REQUIRE_PROPOSAL_SEALS:
+            return False, "proposal missing quantum_seed or quantum_proof"
+        return True, "seals optional"
+
+    ok_proof, msg_proof = verify_quantum_proof(seed, proof, height=height)
+    if not ok_proof:
+        return False, f"quantum_proof invalid: {msg_proof}"
+
+    if "timestamp" in payload and "merkle_root" in payload and "validator" in payload:
+        try:
+            expected_hash = compute_block_hash(
+                height=int(height),
+                timestamp=float(payload.get("timestamp", 0.0)),
+                previous_hash=str(previous_hash),
+                merkle_root=str(payload.get("merkle_root") or ""),
+                quantum_seed=seed,
+                quantum_proof=proof,
+                validator=str(payload.get("validator") or ""),
+                total_fees=float(payload.get("total_fees", 0.0) or 0.0),
+                gas_used=int(payload.get("gas_used", 0) or 0),
+                state_root=str(payload.get("state_root") or ""),
+            ).lower()
+        except Exception as exc:
+            return False, f"block hash recompute failed: {exc}"
+        if expected_hash != block_hash:
+            return False, "proposed block_hash does not match header fields"
+
+    qsm = proof.get("qsm_header")
+    if not isinstance(qsm, dict) or not qsm:
+        return False, "missing qsm_header"
+
+    proposer_addr = str(payload.get("validator") or "").strip().lower()
+    proposer_pk = str(payload.get("validator_public_key") or "").strip()
+    if proposer_pk:
+        try:
+            if address_from_public_key(proposer_pk) != proposer_addr:
+                return False, "validator_public_key does not match validator address"
+        except Exception:
+            return False, "invalid validator_public_key"
+    elif REQUIRE_PROPOSAL_SEALS:
+        return False, "proposal missing validator_public_key"
+
+    spec = proof.get("spectral") if isinstance(proof.get("spectral"), dict) else {}
+    ext = proof.get("extraction") if isinstance(proof.get("extraction"), dict) else {}
+    if db is not None:
+        try:
+            expected_vals = [str(v.address).strip().lower() for v in db.get_validators()]
+        except Exception:
+            expected_vals = [str(v).strip().lower() for v in (qsm.get("validators") or [])]
+    else:
+        expected_vals = [str(v).strip().lower() for v in (qsm.get("validators") or [])]
+        if proposer_addr and proposer_addr not in expected_vals:
+            return False, "proposer absent from qsm_header validators"
+
+    from qsm_header import verify_qsm_header_seal
+
+    ok_qsm, msg_qsm = verify_qsm_header_seal(
+        qsm,
+        height=int(height),
+        merkle_root=str(payload.get("merkle_root") or qsm.get("merkle_root") or ""),
+        state_root=str(payload.get("state_root") or qsm.get("state_root") or ""),
+        previous_digest=str(prev_qsm_digest or ""),
+        validators=expected_vals,
+        spectral_bind=str(spec.get("qsm_bind") or ""),
+        extract_bind=str(ext.get("qsm_bind") or ""),
+        chain_id=int(CFG.chain_id),
+        public_key=proposer_pk,
+    )
+    if not ok_qsm:
+        return False, f"qsm_header invalid: {msg_qsm}"
+    return True, "ok"
 
 
 def _build_vote(payload: dict):
@@ -141,13 +243,22 @@ def _build_vote(payload: dict):
         return None, "chain_id mismatch"
     if len(block_hash) != 64 or any(ch not in "0123456789abcdef" for ch in block_hash):
         return None, "invalid hash"
-    head_h, head_hash = _chain_head()
+    head_h, head_hash, prev_qsm_digest = _chain_head_info()
     if head_h < 0 or not head_hash:
         return None, "no local head"
     if height != head_h + 1:
         return None, "height is not latest+1"
     if previous_hash != head_hash:
         return None, "previous_hash mismatch"
+    ok_prop, prop_err = _verify_proposal_integrity(
+        payload,
+        height=height,
+        block_hash=block_hash,
+        previous_hash=previous_hash,
+        prev_qsm_digest=prev_qsm_digest,
+    )
+    if not ok_prop:
+        return None, prop_err
     signature = sign_transaction(block_hash, SECRET_KEY, algorithm=WALLET_ALGO or None)
     return {
         "address": ADDRESS,
@@ -169,6 +280,8 @@ def health():
             "height": height,
             "p2p_bootstrap": P2P_BOOTSTRAP or None,
             "handshake": WALLET_ALGO or "dilithium",
+            "handshake_version": HS_VERSION,
+            "verifies_proposal_seals": REQUIRE_PROPOSAL_SEALS,
         }
     )
 
@@ -205,7 +318,7 @@ async def _p2p_forever(url: str) -> None:
                         ),
                     ).to_json()
                 )
-                print(f"[QCHAIN] p2p voter connected {url} ({WALLET_ALGO or 'dilithium'})")
+                print(f"[QCHAIN] p2p voter connected {url} ({WALLET_ALGO or 'dilithium'}, hs_v{HS_VERSION})")
                 async for raw in ws:
                     try:
                         msg = Message.from_json(raw)

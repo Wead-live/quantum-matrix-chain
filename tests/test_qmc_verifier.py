@@ -376,3 +376,155 @@ def test_live_evm_rpc_zero_ecc_enforcement() -> None:
         assert info["zero_ecc_strict"] is True
         assert info["ecrecover_disabled"] is True
         assert items[2]["error"]["code"] == -32003
+
+
+def test_p2p_handshake_v2_replay_and_skew_rejected() -> None:
+    """P2P handshake v2 requires fresh timestamp + unique nonce and rejects replays & legacy v1."""
+    import time
+    from quantum_blockchain.p2p.auth import (
+        HS_VERSION,
+        build_handshake_payload,
+        reset_replay_cache,
+        verify_handshake_payload,
+    )
+
+    assert HS_VERSION == 2
+    reset_replay_cache()
+    w = create_wallet(algorithm="dilithium")
+
+    hs = build_handshake_payload(
+        chain_id=7771,
+        node_id="voter-replay-test",
+        height=596900,
+        role="voter",
+        address=w["address"],
+        public_key=w["public_key"],
+        secret_key=w["secret_key"],
+        algorithm="dilithium",
+    )
+    ok1, err1, info1 = verify_handshake_payload(hs, "voter-replay-test", 7771)
+    assert ok1 is True, err1
+    assert info1["hs_version"] == "2"
+
+    # Replaying the exact captured handshake must fail closed
+    ok_replay, err_replay, _ = verify_handshake_payload(hs, "voter-replay-test", 7771)
+    assert ok_replay is False
+    assert "replayed" in err_replay
+
+    # Stale timestamp outside skew window must fail closed
+    stale = build_handshake_payload(
+        chain_id=7771,
+        node_id="voter-replay-test",
+        height=596900,
+        role="voter",
+        address=w["address"],
+        public_key=w["public_key"],
+        secret_key=w["secret_key"],
+        algorithm="dilithium",
+        ts=int(time.time()) - 600,
+    )
+    ok_stale, err_stale, _ = verify_handshake_payload(stale, "voter-replay-test", 7771)
+    assert ok_stale is False
+    assert "skew" in err_stale
+
+    # Legacy v1 handshake without fresh nonce must fail closed by default
+    legacy = dict(hs, hs_version=1)
+    ok_legacy, err_legacy, _ = verify_handshake_payload(legacy, "voter-replay-test", 7771)
+    assert ok_legacy is False
+    assert "v2" in err_legacy
+
+
+def test_voter_proposal_seal_verification_rejects_tampering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_qchain_voter.py must verify block hash, spectral/extraction binds, and QSM header before signing."""
+    import copy
+    import importlib.util
+    import time
+    from quantum_blockchain.consensus import generate_quantum_proof
+    from quantum_blockchain.models import compute_block_hash
+
+    proposer = create_wallet(algorithm="dilithium")
+    voter = create_wallet(algorithm="slh-dsa-128s")
+    wallet_file = tmp_path / "voter.json"
+    wallet_file.write_text(json.dumps(voter), encoding="utf-8")
+
+    monkeypatch.setenv("QCHAIN_VOTER_WALLET_FILE", str(wallet_file))
+    monkeypatch.setenv("QCHAIN_VERIFY_HEAD_URL", "http://127.0.0.1:1/unused")
+    monkeypatch.setenv("QCHAIN_ID", "7771")
+    monkeypatch.setenv("QCHAIN_VOTER_REQUIRE_SEALS", "1")
+
+    spec = importlib.util.spec_from_file_location("qmc_voter_test_mod", str(ROOT / "run_qchain_voter.py"))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    seed = "ab" * 32
+    height = 597000
+    prev_hash = "11" * 32
+    prev_digest = "22" * 32
+    merkle_root = "33" * 32
+    ts = float(int(time.time()))
+    proof = generate_quantum_proof(seed, shots=1000, use_hardware=False)
+    proof["qsm_header"] = qsm_header.attach_qsm_header(
+        height=height,
+        merkle_root=merkle_root,
+        state_root="",
+        previous_digest=prev_digest,
+        validators=[proposer["address"], voter["address"]],
+        spectral_bind=str(proof["spectral"]["qsm_bind"]),
+        extract_bind=str(proof["extraction"]["qsm_bind"]),
+        chain_id=7771,
+        secret_key=proposer["secret_key"],
+    )
+    bhash = compute_block_hash(
+        height=height,
+        timestamp=ts,
+        previous_hash=prev_hash,
+        merkle_root=merkle_root,
+        quantum_seed=seed,
+        quantum_proof=proof,
+        validator=proposer["address"],
+        total_fees=0.0,
+        gas_used=0,
+        state_root="",
+    )
+    proposal = {
+        "hash": bhash,
+        "height": height,
+        "previous_hash": prev_hash,
+        "chain_id": 7771,
+        "validator": proposer["address"],
+        "validator_public_key": proposer["public_key"],
+        "timestamp": ts,
+        "merkle_root": merkle_root,
+        "state_root": "",
+        "total_fees": 0.0,
+        "gas_used": 0,
+        "tx_count": 0,
+        "quantum_seed": seed,
+        "quantum_proof": proof,
+    }
+
+    ok, msg = mod._verify_proposal_integrity(proposal, height, bhash, prev_hash, prev_digest)
+    assert ok is True, msg
+
+    # 1. Missing quantum_proof must fail
+    no_proof = dict(proposal)
+    no_proof.pop("quantum_proof")
+    ok_np, _ = mod._verify_proposal_integrity(no_proof, height, bhash, prev_hash, prev_digest)
+    assert ok_np is False
+
+    # 2. Tampered spectral bind must fail
+    bad_spec = copy.deepcopy(proposal)
+    bad_spec["quantum_proof"]["spectral"]["qsm_bind"] = "00" * 32
+    ok_bs, _ = mod._verify_proposal_integrity(bad_spec, height, bhash, prev_hash, prev_digest)
+    assert ok_bs is False
+
+    # 3. Tampered block hash must fail
+    ok_bh, _ = mod._verify_proposal_integrity(proposal, height, "ff" * 32, prev_hash, prev_digest)
+    assert ok_bh is False
+
+    # 4. Wrong proposer public key must fail
+    bad_pk = copy.deepcopy(proposal)
+    bad_pk["validator_public_key"] = voter["public_key"]
+    ok_pk, _ = mod._verify_proposal_integrity(bad_pk, height, bhash, prev_hash, prev_digest)
+    assert ok_pk is False
