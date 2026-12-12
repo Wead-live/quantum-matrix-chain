@@ -449,6 +449,7 @@ def test_voter_proposal_seal_verification_rejects_tampering(tmp_path: Path, monk
 
     monkeypatch.setenv("QCHAIN_VOTER_WALLET_FILE", str(wallet_file))
     monkeypatch.setenv("QCHAIN_VERIFY_HEAD_URL", "http://127.0.0.1:1/unused")
+    monkeypatch.setenv("QCHAIN_VALIDATOR_SET", f"{proposer['address']},{voter['address']}")
     monkeypatch.setenv("QCHAIN_ID", "7771")
     monkeypatch.setenv("QCHAIN_VOTER_REQUIRE_SEALS", "1")
 
@@ -528,3 +529,59 @@ def test_voter_proposal_seal_verification_rejects_tampering(tmp_path: Path, monk
     bad_pk["validator_public_key"] = voter["public_key"]
     ok_pk, _ = mod._verify_proposal_integrity(bad_pk, height, bhash, prev_hash, prev_digest)
     assert ok_pk is False
+
+    # 5. Spoofed proposer injecting itself into qsm_header.validators must fail (never trust proposal validator list)
+    attacker = create_wallet(algorithm="dilithium")
+    atk_proof = generate_quantum_proof(seed, shots=1000, use_hardware=False)
+    atk_proof["qsm_header"] = qsm_header.attach_qsm_header(
+        height=height,
+        merkle_root=merkle_root,
+        state_root="",
+        previous_digest=prev_digest,
+        validators=[proposer["address"], voter["address"], attacker["address"]],
+        spectral_bind=str(atk_proof["spectral"]["qsm_bind"]),
+        extract_bind=str(atk_proof["extraction"]["qsm_bind"]),
+        chain_id=7771,
+        secret_key=attacker["secret_key"],
+    )
+    atk_hash = compute_block_hash(
+        height=height,
+        timestamp=ts,
+        previous_hash=prev_hash,
+        merkle_root=merkle_root,
+        quantum_seed=seed,
+        quantum_proof=atk_proof,
+        validator=attacker["address"],
+        total_fees=0.0,
+        gas_used=0,
+        state_root="",
+    )
+    atk_prop = dict(
+        proposal,
+        hash=atk_hash,
+        validator=attacker["address"],
+        validator_public_key=attacker["public_key"],
+        quantum_proof=atk_proof,
+    )
+    ok_atk, msg_atk = mod._verify_proposal_integrity(atk_prop, height, atk_hash, prev_hash, prev_digest)
+    assert ok_atk is False
+    assert "not in authoritative staked validator set" in msg_atk
+
+
+def test_zero_ecc_reject_messages_name_exact_eip_types() -> None:
+    """decode_pqc_evm_tx must name EIP-2930/1559/4844/7702 accurately instead of legacy/0x02."""
+    from sdk.qmc_evm_envelope import ZeroEccViolationError, decode_pqc_evm_tx
+
+    cases = [
+        (b"\x01\xf8\x00", "EIP-2930 (0x01)"),
+        (b"\x02\xf8\x00", "EIP-1559 (0x02)"),
+        (b"\x03\xf8\x00", "EIP-4844 (0x03)"),
+        (b"\x04\xf8\x00", "EIP-7702 (0x04)"),
+        (b"\xf8\x00", "legacy secp256k1"),
+    ]
+    for raw, expected in cases:
+        with pytest.raises(ZeroEccViolationError) as exc_info:
+            decode_pqc_evm_tx(raw)
+        err = str(exc_info.value)
+        assert expected in err, f"Expected {expected!r} in {err!r}"
+        assert "legacy/0x" not in err

@@ -256,7 +256,7 @@ def hardware_epoch_status() -> Dict[str, Any]:
         "measured_hardware_epoch_count": len(measured_epochs),
         "ionq": ionq_probe,
         "note": (
-            "30s blocks stay non-blocking on Deterministic Spectral (spectral-cpu; legacy block field quantum-sim) so QPU queues never stall L1 consensus. "
+            "30s blocks stay non-blocking on Deterministic Spectral (spectral-cpu; active simulator block field quantum-sim) so QPU queues never stall L1 consensus. "
             "hardware_poq stays false unless a measured QPU hardware job receipt is anchored."
         ),
         "checked_at": round(now, 3),

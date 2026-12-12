@@ -63,6 +63,8 @@ Or connect **Remix** (`External HTTP Provider` -> `http://127.0.0.1:8545`), **Ha
 | `0x0772` | `QMC_ADDRESS_FROM_PK` | Derives `address(bytes20(sha256(pubKey)))` and validates NIST key length |
 | `0x0773` | `QSM_BIND_VERIFY` | Verifies deterministic QSM Riemann-GUE spectral commitment `(bytes32 seed, bytes32 expectedBind)` |
 
+> **Developer note on disabled ECC precompiles (`0x01`, `0x06–0x08`, `0x0a–0x11`):** Inside `qmc-revm`, calls to `ecrecover`, BN254, KZG, or BLS12-381 fail closed with internal error `QMC_ZERO_ECC_DISABLED`. Because `revm` maps all precompile halts to a generic halt reason, JSON-RPC `eth_call` and Solidity callers receive `execution reverted: PrecompileError` rather than the internal error string.
+
 See [`contracts/evm/QMC20.sol`](../contracts/evm/QMC20.sol) for an ERC-20 with gasless **Post-Quantum Permit (`permitPQC`)**, and [`contracts/evm/QMCMultisig.sol`](../contracts/evm/QMCMultisig.sol) for an M-of-N PQC threshold wallet.
 
 ---

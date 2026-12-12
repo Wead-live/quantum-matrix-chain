@@ -16,6 +16,7 @@ import os
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -77,6 +78,32 @@ os.environ.setdefault("QCHAIN_ENABLE_P2P", "0")
 P2P_BOOTSTRAP = os.environ.get("QCHAIN_P2P_BOOTSTRAP", "").strip()
 VERIFY_HEAD_URL = os.environ.get("QCHAIN_VERIFY_HEAD_URL", "").strip()
 REQUIRE_PROPOSAL_SEALS = os.environ.get("QCHAIN_VOTER_REQUIRE_SEALS", "1") != "0"
+PINNED_VALIDATORS = sorted({
+    a.strip().lower().removeprefix("0x")
+    for a in os.environ.get("QCHAIN_VALIDATOR_SET", "").split(",")
+    if a.strip()
+})
+
+
+def _derive_validators_url(verify_head_url: str) -> str:
+    explicit = os.environ.get("QCHAIN_VALIDATORS_URL", "").strip()
+    if explicit:
+        return explicit
+    if not verify_head_url:
+        return ""
+    if "/block/latest" in verify_head_url:
+        return verify_head_url.replace("/block/latest", "/validators")
+    parts = urllib.parse.urlsplit(verify_head_url)
+    if parts.scheme and parts.netloc:
+        return f"{parts.scheme}://{parts.netloc}/api/qchain/validators"
+    return ""
+
+
+VALIDATORS_URL = _derive_validators_url(VERIFY_HEAD_URL)
+_VAL_CACHE_LOCK = threading.Lock()
+_VAL_CACHE = {"addrs": [], "pks": {}, "ts": 0.0}
+_VAL_CACHE_TTL = 15.0
+_VAL_CACHE_MAX_STALE = 120.0
 if not VERIFY_HEAD_URL:
     os.environ.setdefault("QCHAIN_DB", str(ROOT / "quantum_chain_mainnet.db"))
 
@@ -156,6 +183,100 @@ def _chain_head():
     return h, bh
 
 
+def _validator_set_source() -> str:
+    if PINNED_VALIDATORS:
+        return "pinned_env"
+    if db is not None:
+        return "local_db"
+    if VALIDATORS_URL:
+        return "validators_url"
+    return "unconfigured"
+
+
+def _authoritative_validators(force_refresh: bool = False):
+    """Return authoritative (addresses, pk_by_addr, source).
+
+    Priority:
+      1. QCHAIN_VALIDATOR_SET (locally pinned operator allowlist — zero trust in proposer API)
+      2. Local QCHAIN_DB (db.get_validators())
+      3. Remote QCHAIN_VALIDATORS_URL / derived /validators endpoint
+    Never falls back to proposal-supplied qsm_header.validators.
+    """
+    if PINNED_VALIDATORS:
+        return list(PINNED_VALIDATORS), {}, "pinned_env"
+    if db is not None:
+        try:
+            vals = db.get_validators()
+            addrs = []
+            pks = {}
+            for v in vals:
+                addr = str(getattr(v, "address", "") or "").strip().lower().removeprefix("0x")
+                if not addr:
+                    continue
+                addrs.append(addr)
+                pk = str(getattr(v, "public_key", "") or "").strip()
+                if pk:
+                    pks[addr] = pk
+            return sorted(set(addrs)), pks, "local_db"
+        except Exception:
+            return [], {}, "local_db_error"
+    if not VALIDATORS_URL:
+        return [], {}, "unconfigured"
+
+    now = time.time()
+    with _VAL_CACHE_LOCK:
+        cached_addrs = list(_VAL_CACHE["addrs"])
+        cached_pks = dict(_VAL_CACHE["pks"])
+        cached_ts = float(_VAL_CACHE["ts"])
+    if not force_refresh and cached_addrs and (now - cached_ts) < _VAL_CACHE_TTL:
+        return cached_addrs, cached_pks, "validators_url"
+    if force_refresh and cached_addrs and (now - cached_ts) < 2.0:
+        return cached_addrs, cached_pks, "validators_url"
+
+    try:
+        req = urllib.request.Request(VALIDATORS_URL, headers={"User-Agent": "qmc-voter/2"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+        raw_vals = data.get("validators") if isinstance(data, dict) else None
+        if not isinstance(raw_vals, list):
+            raw_vals = []
+        addrs = []
+        pks = {}
+        for item in raw_vals:
+            if isinstance(item, str):
+                addr = item.strip().lower().removeprefix("0x")
+                if addr:
+                    addrs.append(addr)
+                continue
+            if not isinstance(item, dict):
+                continue
+            if item.get("is_validator") is False:
+                continue
+            stake = item.get("stake")
+            if isinstance(stake, dict) and stake.get("status") not in (None, "", "active"):
+                continue
+            addr = str(item.get("address") or "").strip().lower().removeprefix("0x")
+            if not addr:
+                continue
+            addrs.append(addr)
+            pk = str(item.get("public_key") or "").strip()
+            if pk:
+                pks[addr] = pk
+        addrs = sorted(set(addrs))
+        if addrs:
+            with _VAL_CACHE_LOCK:
+                _VAL_CACHE["addrs"] = addrs
+                _VAL_CACHE["pks"] = pks
+                _VAL_CACHE["ts"] = time.time()
+            return addrs, pks, "validators_url"
+    except Exception:
+        pass
+
+    if cached_addrs and (time.time() - cached_ts) < _VAL_CACHE_MAX_STALE:
+        return cached_addrs, cached_pks, "validators_url_cached"
+    return [], {}, "validators_url_error"
+
+
 def _verify_proposal_integrity(payload: dict, height: int, block_hash: str, previous_hash: str, prev_qsm_digest: str):
     """Verify block hash recomputation, deterministic spectral/extraction binds, and QSM header signature."""
     seed = str(payload.get("quantum_seed") or "").strip()
@@ -205,15 +326,17 @@ def _verify_proposal_integrity(payload: dict, height: int, block_hash: str, prev
 
     spec = proof.get("spectral") if isinstance(proof.get("spectral"), dict) else {}
     ext = proof.get("extraction") if isinstance(proof.get("extraction"), dict) else {}
-    if db is not None:
-        try:
-            expected_vals = [str(v.address).strip().lower() for v in db.get_validators()]
-        except Exception:
-            expected_vals = [str(v).strip().lower() for v in (qsm.get("validators") or [])]
-    else:
-        expected_vals = [str(v).strip().lower() for v in (qsm.get("validators") or [])]
-        if proposer_addr and proposer_addr not in expected_vals:
-            return False, "proposer absent from qsm_header validators"
+    expected_vals, expected_pks, val_source = _authoritative_validators(force_refresh=False)
+    if not expected_vals:
+        return False, f"authoritative validator set unavailable ({val_source})"
+    if not proposer_addr or proposer_addr not in expected_vals:
+        if val_source.startswith("validators_url"):
+            expected_vals, expected_pks, val_source = _authoritative_validators(force_refresh=True)
+        if not proposer_addr or proposer_addr not in expected_vals:
+            return False, f"proposer is not in authoritative staked validator set ({val_source})"
+    registered_pk = expected_pks.get(proposer_addr)
+    if registered_pk and proposer_pk and proposer_pk != registered_pk:
+        return False, "proposer validator_public_key does not match staked validator registry"
 
     from qsm_header import verify_qsm_header_seal
 
@@ -282,6 +405,10 @@ def health():
             "handshake": WALLET_ALGO or "dilithium",
             "handshake_version": HS_VERSION,
             "verifies_proposal_seals": REQUIRE_PROPOSAL_SEALS,
+            "validator_set_source": _validator_set_source(),
+            "pinned_validator_count": len(PINNED_VALIDATORS),
+            "validators_url": VALIDATORS_URL or None,
+            "trusts_proposal_validators": False,
         }
     )
 

@@ -242,15 +242,34 @@ def sign_pqc_evm_tx(
     )
 
 
+_CLASSICAL_TX_TYPES: Dict[int, str] = {
+    0x01: "EIP-2930 (0x01)",
+    0x02: "EIP-1559 (0x02)",
+    0x03: "EIP-4844 (0x03)",
+    0x04: "EIP-7702 (0x04)",
+}
+
+
+def _zero_ecc_reject_msg(first_byte: int) -> str:
+    if first_byte in _CLASSICAL_TX_TYPES:
+        kind = _CLASSICAL_TX_TYPES[first_byte]
+    elif first_byte <= 0x7F:
+        kind = f"EIP-2718 type 0x{first_byte:02x}"
+    else:
+        kind = "legacy secp256k1"
+    return (
+        f"QMC Zero-ECC Policy: classical secp256k1 transaction ({kind}) rejected. "
+        "Sign using QMC Type 0x71 PQC envelope via qmc-signer-proxy or window.qmc."
+    )
+
+
 def decode_pqc_evm_tx(raw_bytes: bytes) -> PqcEvmTx:
     """Decode EIP-2718 Type 0x71 envelope; reject classical ECDSA tx types fail-closed."""
     if not raw_bytes:
         raise ZeroEccViolationError("Empty raw transaction")
     first = raw_bytes[0]
     if first != EVM_TX_TYPE:
-        raise ZeroEccViolationError(
-            f"QMC Zero-ECC Policy: classical secp256k1 transaction (0x{first:02x}) rejected."
-        )
+        raise ZeroEccViolationError(_zero_ecc_reject_msg(first))
     items = rlp.decode(raw_bytes[1:])
     if not isinstance(items, list) or len(items) != 10:
         raise ValueError("Type 0x71 envelope must contain 10 RLP fields")

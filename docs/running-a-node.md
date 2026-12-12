@@ -2,7 +2,7 @@
 
 The QMC node pack runs an external **crypto-agile PQC voter** supporting NIST FIPS 204 (`ML-DSA-44/65/87`), pure hash-based NIST FIPS 205 (`SLH-DSA-SHA2-128s` / `128f`), and hybrid `DUAL-PQC` (`dual-s` / `dual`).
 
-> **Honesty note:** Mainnet consensus currently runs 4 WeAD validators on one AWS host (3-of-4 quorum, `non_wead_operators: 0`, one open external seat; no leader rotation or fork choice yet). Peers authenticate with **P2P handshake v2** (multi-PQC signature over fresh timestamp + 128-bit anti-replay nonce), and `run_qchain_voter.py` independently verifies block hash, deterministic spectral/extraction binds, and the QSM header ML-DSA-44 signature before signing votes (`QCHAIN_VOTER_REQUIRE_SEALS=1`). Installing this pack connects your node over `wss://wead.live/p2p` (Mainnet `7771`) or `wss://wead.live/p2p-testnet` (Testnet `7772`); validator activation requires staking `10,000 QWD` and operator approval (`POST /api/qchain/operators/apply`).
+> **Honesty note:** Mainnet consensus currently runs 4 WeAD validators on one AWS host (3-of-4 quorum, `non_wead_operators: 0`, one open external seat; no leader rotation or fork choice yet). Peers authenticate with **P2P handshake v2** (multi-PQC signature over fresh timestamp + 128-bit anti-replay nonce), and `run_qchain_voter.py` independently verifies block hash, deterministic spectral/extraction binds, authoritative/pinned staked validator membership (never trusting proposal-supplied validator lists), and the QSM header ML-DSA-44 signature before signing votes (`QCHAIN_VOTER_REQUIRE_SEALS=1`). Installing this pack connects your node over `wss://wead.live/p2p` (Mainnet `7771`) or `wss://wead.live/p2p-testnet` (Testnet `7772`); validator activation requires staking `10,000 QWD` and operator approval (`POST /api/qchain/operators/apply`).
 
 ## 1. Download & Unpack
 ```bash
@@ -34,3 +34,4 @@ For **Mainnet (7771)**, set:
 - `QCHAIN_P2P_BOOTSTRAP=wss://wead.live/p2p`
 - `QCHAIN_VERIFY_HEAD_URL=https://wead.live/api/qchain/block/latest`
 - `QCHAIN_ID=7771` / `QCHAIN_NETWORK_NAME=mainnet`
+- **Recommended (trust-minimized validator pinning):** pass `-e QCHAIN_VALIDATOR_SET=<comma-separated-40-hex-addresses>` so your voter verifies proposers and `qsm_header.validators` against your own locally pinned allowlist rather than querying the proposer's `/api/qchain/validators` endpoint (proposals' own validator lists are never trusted).
