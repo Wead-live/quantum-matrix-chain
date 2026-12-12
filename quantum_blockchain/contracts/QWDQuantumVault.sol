@@ -26,7 +26,8 @@ interface IPQCVerifier {
  *         Replaces single-EOA secp256k1 custody with verifiable PQC proof checks,
  *         single-use nullifiers, strict 40-hex recipient validation, monotonic lock nonces,
  *         reentrancy protection, and 48-hour timelocked PQC root upgrades.
- *         Status: Pre-audit hardened contract ready for external security audit.
+ *         Status: Staged for external security review (concrete on-chain IPQCVerifier
+ *         not yet implemented; unaudited and undeployed on Soneium).
  */
 contract QWDQuantumVault {
     IERC20 public immutable qwdToken;

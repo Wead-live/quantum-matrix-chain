@@ -38,7 +38,7 @@ Witness fees (`quantum_blockchain/fees.py`, enforced fail-closed in `chain.py`) 
 
 ---
 
-## Radical Technical Honesty Boundaries
+## Current Protocol Boundaries & Disclosures
 
 We track protocol maturity publicly in code and on the Explorer Scorecard:
 
