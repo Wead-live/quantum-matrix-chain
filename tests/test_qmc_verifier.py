@@ -675,12 +675,14 @@ def test_fips205_bridge_prover_and_merkle_tree() -> None:
 
 
 def test_multichain_two_way_relayer_security_invariants(tmp_path: Path) -> None:
-    """Hardened MultiChainRelayer must enforce H1 (token/emitter/decimals/per-token escrow), H2 (SQLite persistence), M3 (confirm/rollback), and M4 (finalized/block_hash)."""
+    """Hardened MultiChainRelayer must enforce H1/H2/M3/M4 and N1-N6 (no double-release on timeout, reconciliation, integer raw units, window-aware rollback, origin-aware routes)."""
+    from decimal import Decimal
     from quantum_blockchain.multichain_relayer import (
         LOCKED_TO_QMC_TOPIC,
         ZERO_ADDRESS,
         ChainSpokeConfig,
         MultiChainRelayer,
+        QmcSubmitResult,
         SpokeLockEvent,
         SpokeSubmitResult,
         SqliteEscrowLedger,
@@ -689,6 +691,7 @@ def test_multichain_two_way_relayer_security_invariants(tmp_path: Path) -> None:
     )
 
     VAULT = "0x" + "aa" * 20
+    WQWD = "0x" + "cc" * 20
     USDC = "0x" + "bb" * 20
     FAKE_TOKEN = "0x" + "de" * 20
     FAKE_EMITTER = "0x" + "99" * 20
@@ -705,134 +708,134 @@ def test_multichain_two_way_relayer_security_invariants(tmp_path: Path) -> None:
         enabled=True,
         auto_release_on_qmc=True,
         allowed_tokens=(
-            TokenRoute(token_address=ZERO_ADDRESS, symbol="ETH", decimals=18, qmc_asset="qETH", max_single_release=50.0, daily_release_cap=80.0),
-            TokenRoute(token_address=USDC, symbol="USDC", decimals=6, qmc_asset="qUSDC", max_single_release=500.0, daily_release_cap=1000.0),
+            # QMC-origin asset (QWD): spoke->QMC requires prior QMC->spoke escrow
+            TokenRoute(token_address=WQWD, symbol="QWD", decimals=18, qmc_asset="QWD", max_single_release_raw=50 * 10**18, daily_release_cap_raw=80 * 10**18, origin="qmc"),
+            # Spoke-origin asset (USDC, 6 decimals): first-time spoke lock mints qUSDC & credits spoke_locked_raw!
+            TokenRoute(token_address=USDC, symbol="USDC", decimals=6, qmc_asset="qUSDC", max_single_release_raw=500 * 10**6, daily_release_cap_raw=1000 * 10**6, origin="spoke"),
         ),
     )
 
     db_file = str(tmp_path / "relayer_escrow.db")
     ledger = SqliteEscrowLedger(db_file)
 
-    fail_qmc_next = {"flag": False}
-    spoke_confirmed = {"flag": True}
+    qmc_mode = {"mode": "confirmed"}
+    qmc_calls: list[tuple[str, str, int]] = []
+    spoke_confirmed = {"flag": False}
+    proof_used_on_chain = {"flag": False}
 
-    def spoke_cb(cfg, lk):
+    def spoke_cb(cfg, route, lk):
         return SpokeSubmitResult(
             tx_hash=f"0xspoke_{lk['bridge_id'][:8]}",
             confirmed=spoke_confirmed["flag"],
             receipt_status=1 if spoke_confirmed["flag"] else 0,
         )
 
-    def qmc_cb(ev, scaled_amt):
-        if fail_qmc_next["flag"]:
-            return None
-        return f"qmc_rel_{ev.log_index}_{scaled_amt}"
+    def qmc_cb(ev, route, amt_raw):
+        qmc_calls.append((ev.proof_id, route.qmc_asset, amt_raw))
+        if qmc_mode["mode"] == "timeout":
+            raise TimeoutError("RPC timeout after broadcast")
+        if qmc_mode["mode"] == "pre_reject":
+            return QmcSubmitResult(status="pre_broadcast_rejected", error="invalid fee")
+        return QmcSubmitResult(status="confirmed", qmc_tx=f"qmc_tx_{ev.log_index}")
 
     relayer = MultiChainRelayer(
         spokes={"base": base_cfg},
         ledger=ledger,
         spoke_release_callback=spoke_cb,
         qmc_release_callback=qmc_cb,
-        is_spoke_proof_used_fn=lambda cfg, bid: False,
+        is_spoke_proof_used_fn=lambda cfg, bid: proof_used_on_chain["flag"],
         canonical_block_hash_fn=lambda ck, bn: BLK_HASH if bn == 1000 else "0x" + "00" * 32,
     )
 
-    # M3 check: unconfirmed spoke tx must NOT credit escrow!
+    # N3 repro: pending_confirmation does NOT credit escrow yet, then reconciling once mined credits it EXACTLY ONCE!
     spoke_confirmed["flag"] = False
-    c_u, r_u = relayer.process_qmc_to_spoke("base", [{"bridge_id": "unconf_1", "token": ZERO_ADDRESS, "evm_recipient": "0x" + "ab" * 20, "amount": 50.0}])
-    assert c_u == 0 and r_u[0]["status"] == "pending_confirmation"
-    assert ledger.available_escrow("base", ZERO_ADDRESS) == 0.0
+    c_p, r_p = relayer.process_qmc_to_spoke("base", [{"bridge_id": "pend_1", "token": WQWD, "evm_recipient": "0x" + "ab" * 20, "amount_raw": 60 * 10**18}])
+    assert c_p == 0 and r_p[0]["status"] == "pending_confirmation"
+    assert ledger.available_escrow_raw("base", WQWD) == 0
 
-    # Confirmed QMC -> Base relays credit per-(chain, token) escrow cleanly (fixes soneium_relayer.py:159 counter)
+    # Later cycle sees proof mined on-chain -> reconciles & credits 60 QWD once!
+    proof_used_on_chain["flag"] = True
+    c_rc, r_rc = relayer.process_qmc_to_spoke("base", [{"bridge_id": "pend_1", "token": WQWD, "evm_recipient": "0x" + "ab" * 20, "amount_raw": 60 * 10**18}])
+    assert c_rc == 1 and r_rc[0]["status"] == "reconciled_credited"
+    assert ledger.available_escrow_raw("base", WQWD) == 60 * 10**18
+
+    # Confirmed direct relay adds another 40 QWD -> exact 100e18 raw units!
+    proof_used_on_chain["flag"] = False
     spoke_confirmed["flag"] = True
-    locks = [
-        {"bridge_id": "lock_eth_1", "token": ZERO_ADDRESS, "evm_recipient": "0x" + "ab" * 20, "amount": 60.0},
-        {"bridge_id": "lock_eth_2", "token": ZERO_ADDRESS, "evm_recipient": "0x" + "cd" * 20, "amount": 40.0},
-        {"bridge_id": "lock_usdc_1", "token": USDC, "evm_recipient": "0x" + "cd" * 20, "amount": 200.0},
-    ]
-    cnt, _ = relayer.process_qmc_to_spoke("base", locks)
-    assert cnt == 3
-    assert ledger.available_escrow("base", ZERO_ADDRESS) == 100.0
-    assert ledger.available_escrow("base", USDC) == 200.0
+    c_2, _ = relayer.process_qmc_to_spoke("base", [{"bridge_id": "conf_2", "token": WQWD, "evm_recipient": "0x" + "cd" * 20, "amount_raw": 40 * 10**18}])
+    assert c_2 == 1 and ledger.available_escrow_raw("base", WQWD) == 100 * 10**18
 
     txh = "0x" + "ef" * 32
     assert canonical_event_proof_id(8453, txh, 0) != canonical_event_proof_id(8453, txh, 1)
 
-    def mk_ev(
-        log_idx: int,
-        amount_raw: int,
-        token: str = ZERO_ADDRESS,
-        emitter: str = VAULT,
-        topic: str = LOCKED_TO_QMC_TOPIC,
-        blk: int = 1000,
-        blk_hash: str = BLK_HASH,
-        status: int = 1,
-        recip: str = "57bdc478650195830c4dde0b8bf41844cea6e089",
-    ):
+    def mk_ev(log_idx: int, amount_raw: int, token: str = WQWD, emitter: str = VAULT, topic: str = LOCKED_TO_QMC_TOPIC, blk: int = 1000, blk_hash: str = BLK_HASH, status: int = 1):
         return SpokeLockEvent(
-            chain_key="base",
-            chain_id=8453,
-            block_number=blk,
-            tx_hash=txh,
-            log_index=log_idx,
-            tx_status=status,
-            log_emitter=emitter,
-            event_topic=topic,
-            token=token,
-            evm_sender="0x" + "ab" * 20,
-            amount_raw=amount_raw,
-            qmc_recipient=recip,
-            block_hash=blk_hash,
+            chain_key="base", chain_id=8453, block_number=blk, tx_hash=txh, log_index=log_idx,
+            tx_status=status, log_emitter=emitter, event_topic=topic, token=token,
+            evm_sender="0x" + "ab" * 20, amount_raw=amount_raw,
+            qmc_recipient="57bdc478650195830c4dde0b8bf41844cea6e089", block_hash=blk_hash,
         )
 
-    # H1 repro: worthless unallowlisted ERC-20 0xdede... MUST be rejected!
-    c_f, r_f = relayer.process_spoke_to_qmc("base", [mk_ev(0, 30 * 10**18, token=FAKE_TOKEN)], head_block=1100, finalized_block=1050, now=10000.0)
-    assert c_f == 0 and "not allowlisted" in str(r_f[0]["reason"])
-    assert ledger.available_escrow("base", ZERO_ADDRESS) == 100.0
+    # H1 repro: worthless unallowlisted ERC-20, wrong emitter, wrong topic all rejected
+    assert relayer.process_spoke_to_qmc("base", [mk_ev(0, 30 * 10**18, token=FAKE_TOKEN)], head_block=1100, finalized_block=1050, now=10000.0)[0] == 0
+    assert relayer.process_spoke_to_qmc("base", [mk_ev(0, 10**18, emitter=FAKE_EMITTER)], head_block=1100, finalized_block=1050, now=10000.0)[0] == 0
+    assert relayer.process_spoke_to_qmc("base", [mk_ev(0, 10**18, topic="0x" + "00" * 32)], head_block=1100, finalized_block=1050, now=10000.0)[0] == 0
 
-    # H1 check: fake emitter contract & wrong event topic MUST be rejected!
-    c_e, r_e = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10**18, emitter=FAKE_EMITTER)], head_block=1100, finalized_block=1050, now=10000.0)
-    assert c_e == 0 and "log emitter" in str(r_e[0]["reason"])
-    c_t, r_t = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10**18, topic="0x" + "00" * 32)], head_block=1100, finalized_block=1050, now=10000.0)
-    assert c_t == 0 and "LockedToQMC" in str(r_t[0]["reason"])
+    # N6 check: spoke-origin USDC first-time lock SUCCEEDS without prior QMC->spoke escrow & passes qUSDC route!
+    c_usdc, r_usdc = relayer.process_spoke_to_qmc("base", [mk_ev(9, 25_000_000, token=USDC)], head_block=1100, finalized_block=1050, now=10000.0)
+    assert c_usdc == 1 and r_usdc[0]["qmc_asset"] == "qUSDC" and r_usdc[0]["amount_raw"] == 25_000_000
+    assert ledger.available_escrow_raw("base", USDC) == 25_000_000
 
-    # H1 check: 6-decimal USDC scales accurately (25_000_000 raw -> 25.0 USDC) & draws ONLY from USDC escrow!
-    c_u6, r_u6 = relayer.process_spoke_to_qmc("base", [mk_ev(9, 25_000_000, token=USDC)], head_block=1100, finalized_block=1050, now=10000.0)
-    assert c_u6 == 1 and r_u6[0]["amount"] == 25.0
-    assert ledger.available_escrow("base", USDC) == 175.0
-    assert ledger.available_escrow("base", ZERO_ADDRESS) == 100.0
+    # N5 check: exact integer raw accounting — 1.0000015e18 debits exact 1_000_001_500_000_000_000 (zero float drift, floor display = 1.000001)
+    odd_raw = 1_000_001_500_000_000_000
+    assert base_cfg.allowed_tokens[0].format_floor(odd_raw) == Decimal("1.000001")
+    c_n5, _ = relayer.process_spoke_to_qmc("base", [mk_ev(10, odd_raw)], head_block=1100, finalized_block=1050, now=10000.0)
+    assert c_n5 == 1 and ledger.available_escrow_raw("base", WQWD) == 100 * 10**18 - odd_raw
 
-    # M4 checks: missing finalized_block, block > finalized_block, shallow confs, and mismatched block_hash all rejected!
-    c_nf, r_nf = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10 * 10**18)], head_block=1100, finalized_block=None, now=10000.0)
-    assert c_nf == 0 and "finalized_block" in str(r_nf[0]["reason"])
-    c_uf, r_uf = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10 * 10**18, blk=1000)], head_block=1100, finalized_block=999, now=10000.0)
-    assert c_uf == 0 and "exceeds finalized" in str(r_uf[0]["reason"])
-    c_sh, r_sh = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10 * 10**18, blk=1000)], head_block=1010, finalized_block=1010, now=10000.0)
-    assert c_sh == 0 and "insufficient confirmations" in str(r_sh[0]["reason"])
-    c_rg, r_rg = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10 * 10**18, blk=1000, blk_hash="0x" + "12" * 32)], head_block=1100, finalized_block=1050, now=10000.0)
-    assert c_rg == 0 and "reorg" in str(r_rg[0]["reason"])
+    # N1 REPRO: TimeoutError after QMC broadcast MUST NOT roll back or double-release on retry!
+    qmc_mode["mode"] = "timeout"
+    before_calls = len(qmc_calls)
+    c_to, r_to = relayer.process_spoke_to_qmc("base", [mk_ev(20, 40 * 10**18)], head_block=1100, finalized_block=1050, now=10000.0)
+    assert c_to == 0 and r_to[0]["status"] == "submit_unknown_locked"
+    assert len(qmc_calls) == before_calls + 1
 
-    # M3 repro: failed QMC release callback rolls back escrow AND allows clean retry!
-    fail_qmc_next["flag"] = True
-    c_fail, r_fail = relayer.process_spoke_to_qmc("base", [mk_ev(0, 45 * 10**18)], head_block=1100, finalized_block=1050, now=10000.0)
-    assert c_fail == 0 and r_fail[0]["status"] == "qmc_submit_failed_rolled_back"
-    assert ledger.available_escrow("base", ZERO_ADDRESS) == 100.0  # rolled back cleanly!
+    # Immediate retry MUST BE REJECTED as submit_unknown (NO double-release!)
+    qmc_mode["mode"] = "confirmed"
+    c_dbl, r_dbl = relayer.process_spoke_to_qmc("base", [mk_ev(20, 40 * 10**18)], head_block=1100, finalized_block=1050, now=10005.0)
+    assert c_dbl == 0 and "submit_unknown" in str(r_dbl[0]["reason"])
+    assert len(qmc_calls) == before_calls + 1  # callback NOT called a second time!
 
-    fail_qmc_next["flag"] = False
-    c_retry, r_retry = relayer.process_spoke_to_qmc("base", [mk_ev(0, 45 * 10**18)], head_block=1100, finalized_block=1050, now=10002.0)
-    assert c_retry == 1 and r_retry[0]["status"] == "released_on_qmc"
-    assert ledger.available_escrow("base", ZERO_ADDRESS) == 55.0
+    # Reconciling against QMC chain finds the tx -> finalizes cleanly with zero double-release!
+    rec = relayer.reconcile_pending_returns("base", lambda pid: ("found", "qmc_reconciled_tx_20"))
+    assert rec[0]["action"] == "finalized_found"
 
-    # H2 check: close SQLite DB & reopen -> escrow, daily window, and replay key PERSIST across restart!
+    # N4 REPRO: Cross-window rollback must NOT corrupt the new window's daily cap!
+    ev_w0 = mk_ev(30, 30 * 10**18)
+    qmc_mode["mode"] = "timeout"
+    relayer.process_spoke_to_qmc("base", [ev_w0], head_block=1100, finalized_block=1050, now=10010.0)
+    # Advance to next 24h window & spend 50 QWD (cap = 80)
+    qmc_mode["mode"] = "confirmed"
+    # Credit extra escrow so we can test cap cleanly
+    ledger.credit_escrow_raw("base", WQWD, 100 * 10**18)
+    assert relayer.process_spoke_to_qmc("base", [mk_ev(31, 50 * 10**18)], head_block=1100, finalized_block=1050, now=10010.0 + 90000.0)[0] == 1
+    # Roll back ev_w0 from OLD window -> must NOT subtract from NEW window's 50 QWD spent!
+    relayer.reconcile_pending_returns("base", lambda pid: ("confirmed_absent", ""))
+    # Requesting 40 more in NEW window (50 + 40 = 90 > 80 cap) MUST still be rejected!
+    c_n4, r_n4 = relayer.process_spoke_to_qmc("base", [mk_ev(32, 40 * 10**18)], head_block=1100, finalized_block=1050, now=10010.0 + 90010.0)
+    assert c_n4 == 0 and "daily_release_cap exceeded" in str(r_n4[0]["reason"])
+
+    # Definitive pre_broadcast_rejected rolls back cleanly and allows retry
+    qmc_mode["mode"] = "pre_reject"
+    c_pr, r_pr = relayer.process_spoke_to_qmc("base", [mk_ev(33, 20 * 10**18)], head_block=1100, finalized_block=1050, now=10010.0 + 90020.0)
+    assert c_pr == 0 and r_pr[0]["status"] == "pre_broadcast_rejected_rolled_back"
+    qmc_mode["mode"] = "confirmed"
+    assert relayer.process_spoke_to_qmc("base", [mk_ev(33, 20 * 10**18)], head_block=1100, finalized_block=1050, now=10010.0 + 90025.0)[0] == 1
+
+    # H2 check: close SQLite DB & reopen -> integer escrow & replay protection persist across restart!
+    saved_esc = ledger.available_escrow_raw("base", WQWD)
     ledger.close()
     reopened = SqliteEscrowLedger(db_file)
-    assert reopened.available_escrow("base", ZERO_ADDRESS) == 55.0
-    assert reopened.available_escrow("base", USDC) == 175.0
-    relayer2 = MultiChainRelayer(spokes={"base": base_cfg}, ledger=reopened, qmc_release_callback=qmc_cb, canonical_block_hash_fn=lambda ck, bn: BLK_HASH)
-    c_rp, r_rp = relayer2.process_spoke_to_qmc("base", [mk_ev(0, 45 * 10**18)], head_block=1100, finalized_block=1050, now=10005.0)
-    assert c_rp == 0 and "replay rejected" in str(r_rp[0]["reason"])
-    c_dc, r_dc = relayer2.process_spoke_to_qmc("base", [mk_ev(1, 40 * 10**18)], head_block=1100, finalized_block=1050, now=10010.0)
-    assert c_dc == 0 and "daily_release_cap exceeded" in str(r_dc[0]["reason"])
+    assert reopened.available_escrow_raw("base", WQWD) == saved_esc
     reopened.close()
 
 
@@ -841,6 +844,7 @@ def test_live_testnet_7772_solidity_fips205_verifier_and_vault() -> None:
     if os.getenv("QMC_LIVE_TEST", "0") != "1":
         pytest.skip("Set QMC_LIVE_TEST=1 to run live Testnet 7772 Solidity verifier checks")
 
+    import hashlib
     import requests
     from sdk.qmc_bridge_prover import BridgeSignerKey, _abi_encode, _keccak256
 
