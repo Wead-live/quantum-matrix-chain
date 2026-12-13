@@ -6,24 +6,23 @@ IMPORTANT STATUS NOTE:
   NOT yet wired to a running mainnet daemon; mainnet Soneium (1868) and QMC (7771)
   remain unchanged pending external audit.
 
-Security hardening (closing H1/H2/M3/M4 and N1-N6):
-  - H1: Strict per-chain TokenRoute allowlist with exact decimals, per-(chain, token)
-        isolation, log_emitter == vault_contract, and LockedToQMC topic checks.
-  - H2: Atomic SQLite WAL persistence (SqliteEscrowLedger) across restarts.
-  - N1/N2: NEVER deletes a replay key on an ambiguous failure (timeout/crash).
-        Distinguishes definitive pre-broadcast rejection (safe rollback) from
-        unknown broadcast outcome (marked 'submit_unknown', replay key kept locked)
-        and provides explicit reconcile_pending_returns() against QMC chain state.
-  - N3: Tracks outbound QMC->spoke relays in SQLite ('pending_confirmation' ->
-        'credited') with reconcile_outbound_relays() so delayed confirmations credit
-        escrow exactly once.
-  - N4: Stores reservation window_start; rollbacks decrement daily window_spent
-        only if the reservation belongs to the current window.
-  - N5: Exact arbitrary-precision integer raw units (stored as TEXT in SQLite) end
-        to end — zero float/REAL drift, zero half-even over-crediting, zero lost dust.
-        Human/6-dp conversion uses explicit ROUND_FLOOR.
-  - N6: Origin-aware invariants ('qmc' vs 'spoke' native assets) and passes full
-        (event, TokenRoute, amount_raw) to qmc_release_callback.
+Security hardening (closing H1/H2/M3/M4, N1-N6, and R1-R5):
+  - H1/N6: Strict per-chain TokenRoute allowlist with exact decimals, origin-aware
+        invariants ('qmc' vs 'spoke'), per-(chain, token) isolation, emitter == vault,
+        LockedToQMC topic checks, and full (event, route, amount_raw) callback args.
+  - H2/N5: Durable SQLite WAL persistence using exact integer raw units (TEXT) and
+        ROUND_FLOOR display formatting (zero float drift, zero over-crediting).
+  - N1/N2/R1/R2: Ambiguous QMC failures (exceptions, timeouts, None, or malformed
+        returns) lock as 'submit_unknown' without deleting replay keys; reconciliation
+        requires a minimum grace-period age (default 300s) before accepting
+        'confirmed_absent' (production daemons must pair with a QMC-side proof_id
+        nullifier).
+  - N3/R3/R4/R5: Outbound relays reserve BEFORE calling spoke_release_callback
+        (checking spoke-origin backing upfront, zero duplicate spoke submissions while
+        pending, reverted receipt_status==0 marked 'reverted' with reserve rollback,
+        crash-before-record recovery, single-rollback SQLite guard, and optional
+        VerifiedSpokeReceipt emitter/finality/amount verification).
+  - N4: Window-aware rollback (decrements window_spent_raw only on matching window_start).
 """
 
 from __future__ import annotations
@@ -35,7 +34,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_FLOOR
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from sdk.qmc_bridge_prover import _keccak256
 
@@ -62,21 +61,12 @@ def _norm_evm_addr(addr: str) -> str:
 
 @dataclass(frozen=True)
 class TokenRoute:
-    """Allowlisted asset route on a spoke chain using exact integer raw units (N5, N6).
+    """Allowlisted asset route on a spoke chain using exact integer raw units (N5, N6)."""
 
-    origin:
-      - "qmc":   QMC-origin asset (e.g. QWD wrapped on spoke). QMC->spoke credits
-                 escrow; spoke->QMC unlocks strictly <= escrowed raw units.
-      - "spoke": Spoke-origin asset (e.g. ETH->qETH, USDC->qUSDC). Spoke->QMC
-                 locks in spoke vault and mints wrapped asset on QMC (increasing
-                 spoke_locked_raw); QMC->spoke burns wrapped and unlocks strictly
-                 <= spoke_locked_raw.
-    """
-
-    token_address: str  # ZERO_ADDRESS for native gas coin, else ERC-20 address
+    token_address: str
     symbol: str
     decimals: int
-    qmc_asset: str  # e.g. "QWD", "qETH", "qUSDC"
+    qmc_asset: str
     max_single_release_raw: int
     daily_release_cap_raw: int
     origin: str = "qmc"  # "qmc" | "spoke"
@@ -95,7 +85,7 @@ class TokenRoute:
         return _norm_evm_addr(self.token_address)
 
     def format_floor(self, amount_raw: int, places: int = 6) -> Decimal:
-        """Convert exact integer raw units to display Decimal using ROUND_FLOOR (never rounds up)."""
+        """Convert exact integer raw units to display Decimal using ROUND_FLOOR."""
         q = Decimal(10) ** (-places)
         val = Decimal(int(amount_raw)) / (Decimal(10) ** int(self.decimals))
         return val.quantize(q, rounding=ROUND_FLOOR)
@@ -114,6 +104,8 @@ class ChainSpokeConfig:
     verifier_contract: str = ""
     min_confirmations: int = 32
     require_finalized_tag: bool = True
+    require_verified_receipt: bool = False
+    min_reconcile_age_sec: float = 300.0
     enabled: bool = False
     auto_release_on_qmc: bool = False
     allowed_tokens: Tuple[TokenRoute, ...] = ()
@@ -163,26 +155,30 @@ def normalize_qmc_address(addr: str) -> str:
 
 
 @dataclass(frozen=True)
+class VerifiedSpokeReceipt:
+    """Verified finalized spoke receipt (addresses R5: emitter, finality & amount checked)."""
+
+    receipt_status: int  # 1 = success, 0 = reverted
+    emitter: str = ""
+    verified_amount_raw: Optional[int] = None
+    finalized: bool = False
+
+
+@dataclass(frozen=True)
 class SpokeSubmitResult:
     """Outcome of submitting a QMC->spoke relay tx."""
 
     tx_hash: str
     confirmed: bool = False
     receipt_status: int = 0
+    emitter: str = ""
+    verified_amount_raw: Optional[int] = None
+    finalized: bool = False
 
 
 @dataclass(frozen=True)
 class QmcSubmitResult:
-    """Explicit outcome of submitting a spoke->QMC release/mint tx (fixes N1).
-
-    status:
-      - "confirmed":             Broadcast and accepted on QMC (qmc_tx required).
-      - "pre_broadcast_rejected": Definitively rejected BEFORE any tx was broadcast
-                                 (safe to roll back reservation).
-      - "unknown":               Ambiguous outcome (network/RPC timeout after send).
-                                 Replay key stays LOCKED as 'submit_unknown' until
-                                 reconcile_pending_returns() verifies QMC chain state.
-    """
+    """Explicit outcome of submitting a spoke->QMC release/mint tx."""
 
     status: str  # "confirmed" | "pre_broadcast_rejected" | "unknown"
     qmc_tx: str = ""
@@ -225,8 +221,12 @@ class SqliteEscrowLedger:
             self._conn.execute("PRAGMA synchronous=FULL")
         self._init_schema()
 
+    def _safe_rollback(self) -> None:
+        """Roll back active SQLite transaction safely without double-ROLLBACK error (fixes R4)."""
+        if self._conn.in_transaction:
+            self._conn.execute("ROLLBACK")
+
     def _init_schema(self) -> None:
-        # All raw token amounts are stored as exact decimal-string integers (arbitrary 256-bit precision, N5).
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS escrow_balances (
@@ -254,6 +254,7 @@ class SqliteEscrowLedger:
                 qmc_recipient TEXT NOT NULL,
                 amount_raw TEXT NOT NULL,
                 window_start REAL NOT NULL,
+                broadcast_started_at REAL NOT NULL DEFAULT 0.0,
                 status TEXT NOT NULL,
                 qmc_tx TEXT DEFAULT '',
                 created_at REAL NOT NULL
@@ -305,14 +306,91 @@ class SqliteEscrowLedger:
             self._set_escrow_pair(k, t, esc + int(amount_raw), rel)
             self._conn.execute("COMMIT")
         except Exception:
-            self._conn.execute("ROLLBACK")
+            self._safe_rollback()
             raise
 
     def available_escrow_raw(self, chain_key: str, token_address: str) -> int:
         esc, rel = self._get_escrow_pair(chain_key.lower(), _norm_evm_addr(token_address))
         return esc - rel
 
-    def record_outbound_relay(
+    # ------------------------------------------------------------------
+    # Outbound (QMC -> Spoke) Pre-Submit Reservation & Reconciliation (R3/R4)
+    # ------------------------------------------------------------------
+
+    def reserve_outbound_relay(
+        self,
+        bridge_id: str,
+        chain_key: str,
+        token_address: str,
+        origin: str,
+        amount_raw: int,
+        now: Optional[float] = None,
+    ) -> Tuple[str, str]:
+        """Reserve outbound relay BEFORE calling spoke_release_callback (fixes R3 & R4).
+
+        Returns (state, existing_spoke_tx):
+          - ("reserved", "")                     -> safe to submit to spoke chain
+          - ("already_credited", tx)             -> already completed
+          - ("already_pending", tx)              -> in flight; DO NOT re-submit!
+          - ("insufficient_spoke_backing", "")   -> spoke-origin unlock exceeds backing (no tx sent)
+        """
+        k = chain_key.lower()
+        t = _norm_evm_addr(token_address)
+        amt = int(amount_raw)
+        if amt <= 0:
+            raise ValueError("amount_raw must be positive")
+        now_ts = time.time() if now is None else float(now)
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT status, spoke_tx FROM outbound_relays WHERE bridge_id=?", (bridge_id,)
+            ).fetchone()
+            if row:
+                st, stx = str(row[0]), str(row[1] or "")
+                if st == "credited":
+                    self._conn.execute("COMMIT")
+                    return "already_credited", stx
+                if st == "pending_confirmation":
+                    self._conn.execute("COMMIT")
+                    return "already_pending", stx
+
+            if origin == "spoke":
+                esc, rel = self._get_escrow_pair(k, t)
+                if amt > esc - rel:
+                    self._safe_rollback()
+                    return "insufficient_spoke_backing", ""
+                # Reserve spoke-origin backing upfront BEFORE submitting to spoke chain (R4)
+                self._set_escrow_pair(k, t, esc, rel + amt)
+
+            self._conn.execute(
+                """
+                INSERT INTO outbound_relays(bridge_id, chain_key, token_addr, origin, amount_raw, spoke_tx, status, created_at)
+                VALUES (?, ?, ?, ?, ?, '', 'pending_confirmation', ?)
+                ON CONFLICT(bridge_id)
+                DO UPDATE SET spoke_tx='', status='pending_confirmation', created_at=excluded.created_at
+                """,
+                (bridge_id, k, t, origin, str(amt), now_ts),
+            )
+            self._conn.execute("COMMIT")
+            return "reserved", ""
+        except Exception:
+            self._safe_rollback()
+            raise
+
+    def update_outbound_tx(self, bridge_id: str, spoke_tx: str) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                "UPDATE outbound_relays SET spoke_tx=? WHERE bridge_id=? AND status='pending_confirmation'",
+                (spoke_tx, bridge_id),
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._safe_rollback()
+            raise
+
+    def finalize_outbound_credited(
         self,
         bridge_id: str,
         chain_key: str,
@@ -320,51 +398,75 @@ class SqliteEscrowLedger:
         origin: str,
         amount_raw: int,
         spoke_tx: str,
-        confirmed: bool,
     ) -> str:
-        """Track QMC->spoke relay idempotently so pending confirmations credit escrow exactly once (N3)."""
+        """Mark outbound relay credited exactly once (handles both reserved and crash-recovered rows, R3)."""
         k = chain_key.lower()
         t = _norm_evm_addr(token_address)
         amt = int(amount_raw)
-        if amt <= 0:
-            raise ValueError("amount_raw must be positive")
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             row = self._conn.execute(
-                "SELECT status FROM outbound_relays WHERE bridge_id=?", (bridge_id,)
+                "SELECT status, amount_raw FROM outbound_relays WHERE bridge_id=?", (bridge_id,)
             ).fetchone()
-            if row and row[0] == "credited":
+            prior = str(row[0]) if row else None
+            if prior == "credited":
                 self._conn.execute("COMMIT")
                 return "already_credited"
+            if prior == "pending_confirmation" and int(row[1]) != amt:
+                self._safe_rollback()
+                raise ValueError(f"finalize amount_raw {amt} != reserved amount_raw {int(row[1])}")
 
-            if confirmed:
-                esc, rel = self._get_escrow_pair(k, t)
-                if origin == "qmc":
-                    # QMC->spoke locks QWD on QMC & mints wrapped on spoke -> increases returnable escrow
-                    self._set_escrow_pair(k, t, esc + amt, rel)
-                else:
-                    # Spoke-origin asset returning from QMC to spoke unlocks spoke vault liquidity
-                    if amt > esc - rel:
-                        self._conn.execute("ROLLBACK")
-                        raise ValueError("spoke-origin unlock exceeds recorded spoke locked liquidity")
-                    self._set_escrow_pair(k, t, esc, rel + amt)
-                new_status = "credited"
-            else:
-                new_status = "pending_confirmation"
+            esc, rel = self._get_escrow_pair(k, t)
+            if origin == "qmc":
+                # QMC-origin asset now confirmed on spoke -> credit returnable escrow once
+                self._set_escrow_pair(k, t, esc + amt, rel)
+            elif prior != "pending_confirmation":
+                # Crash-before-reserve recovery for spoke-origin unlock
+                if amt > esc - rel:
+                    self._safe_rollback()
+                    raise ValueError("spoke-origin unlock exceeds recorded spoke locked liquidity")
+                self._set_escrow_pair(k, t, esc, rel + amt)
 
             self._conn.execute(
                 """
                 INSERT INTO outbound_relays(bridge_id, chain_key, token_addr, origin, amount_raw, spoke_tx, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 'credited', ?)
                 ON CONFLICT(bridge_id)
-                DO UPDATE SET spoke_tx=excluded.spoke_tx, status=excluded.status
+                DO UPDATE SET spoke_tx=excluded.spoke_tx, status='credited'
                 """,
-                (bridge_id, k, t, origin, str(amt), spoke_tx, new_status, time.time()),
+                (bridge_id, k, t, origin, str(amt), spoke_tx, time.time()),
             )
             self._conn.execute("COMMIT")
-            return new_status
+            return "credited"
         except Exception:
-            self._conn.execute("ROLLBACK")
+            self._safe_rollback()
+            raise
+
+    def mark_outbound_failed(self, bridge_id: str, new_status: str = "reverted") -> bool:
+        """Mark a pending outbound relay as reverted/failed_pre_broadcast & restore spoke-origin reserve (R3)."""
+        if new_status not in ("reverted", "failed_pre_broadcast"):
+            raise ValueError(f"Invalid outbound failure status: {new_status!r}")
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT chain_key, token_addr, origin, amount_raw, status FROM outbound_relays WHERE bridge_id=?",
+                (bridge_id,),
+            ).fetchone()
+            if not row or str(row[4]) != "pending_confirmation":
+                self._conn.execute("COMMIT")
+                return False
+            k, t, origin, amt = str(row[0]), str(row[1]), str(row[2]), int(row[3])
+            if origin == "spoke":
+                esc, rel = self._get_escrow_pair(k, t)
+                self._set_escrow_pair(k, t, esc, max(0, rel - amt))
+            self._conn.execute(
+                "UPDATE outbound_relays SET status=? WHERE bridge_id=?",
+                (new_status, bridge_id),
+            )
+            self._conn.execute("COMMIT")
+            return True
+        except Exception:
+            self._safe_rollback()
             raise
 
     def get_pending_outbound_relays(self, chain_key: str) -> List[Dict[str, object]]:
@@ -388,6 +490,10 @@ class SqliteEscrowLedger:
             "SELECT status FROM outbound_relays WHERE bridge_id=?", (bridge_id,)
         ).fetchone()
         return str(row[0]) if row else None
+
+    # ------------------------------------------------------------------
+    # Inbound (Spoke -> QMC) Reservation, Broadcast Timestamp & Reconcile
+    # ------------------------------------------------------------------
 
     def reserve_return(
         self,
@@ -459,15 +565,14 @@ class SqliteEscrowLedger:
                 "SELECT status FROM processed_events WHERE proof_id=?", (pid,)
             ).fetchone()
             if existing is not None:
-                self._conn.execute("ROLLBACK")
+                self._safe_rollback()
                 return False, f"event proof_id {pid[:16]}... already processed ({existing[0]}, replay rejected)", None
 
             esc_raw, rel_raw = self._get_escrow_pair(k, token_norm)
             if route.origin == "qmc":
-                # Returning QMC-origin QWD: must not exceed escrowed QWD for this spoke
                 avail = esc_raw - rel_raw
                 if amt_raw > avail:
-                    self._conn.execute("ROLLBACK")
+                    self._safe_rollback()
                     return (
                         False,
                         f"escrow solvency guard: requested {amt_raw} > available {avail} raw units of {route.symbol} on {k}",
@@ -483,7 +588,7 @@ class SqliteEscrowLedger:
                 win_start = now_ts
                 win_spent = 0
             if win_spent + amt_raw > int(route.daily_release_cap_raw):
-                self._conn.execute("ROLLBACK")
+                self._safe_rollback()
                 return (
                     False,
                     f"daily_release_cap exceeded for {route.symbol} on {k} ({win_spent + amt_raw} > {route.daily_release_cap_raw})",
@@ -502,14 +607,14 @@ class SqliteEscrowLedger:
             if route.origin == "qmc":
                 self._set_escrow_pair(k, t=token_norm, escrowed=esc_raw, released=rel_raw + amt_raw)
             else:
-                # Spoke-origin lock increases spoke_locked_raw backing wrapped qETH/qUSDC on QMC (N6)
                 self._set_escrow_pair(k, t=token_norm, escrowed=esc_raw + amt_raw, released=rel_raw)
 
             self._conn.execute(
                 """
                 INSERT INTO processed_events
-                    (proof_id, chain_key, token_addr, origin, chain_id, tx_hash, log_index, qmc_recipient, amount_raw, window_start, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?)
+                    (proof_id, chain_key, token_addr, origin, chain_id, tx_hash, log_index,
+                     qmc_recipient, amount_raw, window_start, broadcast_started_at, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?)
                 """,
                 (
                     pid,
@@ -523,12 +628,13 @@ class SqliteEscrowLedger:
                     str(amt_raw),
                     win_start,
                     now_ts,
+                    now_ts,
                 ),
             )
             self._conn.execute("COMMIT")
             return True, "ok", route
         except Exception:
-            self._conn.execute("ROLLBACK")
+            self._safe_rollback()
             raise
 
     def mark_return_status(self, proof_id: str, status: str, qmc_tx: str = "") -> None:
@@ -540,13 +646,17 @@ class SqliteEscrowLedger:
             )
             self._conn.execute("COMMIT")
         except Exception:
-            self._conn.execute("ROLLBACK")
+            self._safe_rollback()
             raise
 
     def get_unreconciled_returns(self, chain_key: str) -> List[Dict[str, object]]:
-        """List 'reserved' or 'submit_unknown' rows needing reconciliation after crash/timeout (N1/N2)."""
         rows = self._conn.execute(
-            "SELECT proof_id, token_addr, origin, amount_raw, qmc_recipient, status FROM processed_events WHERE chain_key=? AND status IN ('reserved', 'submit_unknown')",
+            """
+            SELECT proof_id, token_addr, origin, amount_raw, qmc_recipient,
+                   broadcast_started_at, created_at, status
+            FROM processed_events
+            WHERE chain_key=? AND status IN ('reserved', 'submit_unknown')
+            """,
             (chain_key.lower(),),
         ).fetchall()
         return [
@@ -556,13 +666,15 @@ class SqliteEscrowLedger:
                 "origin": r[2],
                 "amount_raw": int(r[3]),
                 "qmc_recipient": r[4],
-                "status": r[5],
+                "broadcast_started_at": float(r[5]),
+                "created_at": float(r[6]),
+                "status": r[7],
             }
             for r in rows
         ]
 
     def rollback_return(self, proof_id: str, *, allow_unknown: bool = False) -> bool:
-        """Undo a reservation ONLY on definitive pre-broadcast failure or explicit reconciled non-existence (N1/N4)."""
+        """Undo a reservation ONLY on definitive pre-broadcast failure or aged reconciled absence."""
         allowed_statuses = ("reserved", "submit_unknown") if allow_unknown else ("reserved",)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -571,7 +683,7 @@ class SqliteEscrowLedger:
                 (proof_id,),
             ).fetchone()
             if not row or row[5] not in allowed_statuses:
-                self._conn.execute("ROLLBACK")
+                self._safe_rollback()
                 return False
             k, token_norm, origin, amt_raw, res_win_start = (
                 str(row[0]),
@@ -586,7 +698,6 @@ class SqliteEscrowLedger:
             else:
                 self._set_escrow_pair(k, token_norm, max(0, esc_raw - amt_raw), rel_raw)
 
-            # N4 fix: ONLY decrement daily_windows.window_spent_raw if window_start matches!
             wrow = self._conn.execute(
                 "SELECT window_start, window_spent_raw FROM daily_windows WHERE chain_key=? AND token_addr=?",
                 (k, token_norm),
@@ -602,11 +713,46 @@ class SqliteEscrowLedger:
             self._conn.execute("COMMIT")
             return True
         except Exception:
-            self._conn.execute("ROLLBACK")
+            self._safe_rollback()
             raise
 
 
 ChainEscrowLedger = SqliteEscrowLedger
+
+
+def _validate_receipt_for_credit(
+    cfg: ChainSpokeConfig,
+    expected_amount_raw: int,
+    receipt: Union[int, VerifiedSpokeReceipt, None],
+) -> Tuple[Optional[int], str]:
+    """Validate receipt status + optional emitter/finality/amount fields (R5).
+
+    Returns (status_int_or_None, reason).
+    """
+    if receipt is None:
+        return None, "pending"
+    if isinstance(receipt, VerifiedSpokeReceipt):
+        if int(receipt.receipt_status) == 0:
+            return 0, "reverted"
+        if int(receipt.receipt_status) != 1:
+            return None, "unknown_status"
+        if cfg.require_verified_receipt:
+            if not receipt.finalized:
+                return None, "receipt_not_finalized"
+            if not cfg.vault_contract:
+                return None, "vault_contract_unconfigured"
+            try:
+                if _norm_evm_addr(receipt.emitter) != _norm_evm_addr(cfg.vault_contract):
+                    return None, "receipt_emitter_mismatch"
+            except ValueError:
+                return None, "invalid_receipt_emitter"
+            if receipt.verified_amount_raw is None or int(receipt.verified_amount_raw) != int(expected_amount_raw):
+                return None, "receipt_amount_mismatch"
+        return 1, "verified"
+    # Plain int status (1 = success, 0 = reverted)
+    if cfg.require_verified_receipt and int(receipt) == 1:
+        return None, "verified_receipt_object_required"
+    return int(receipt), "ok"
 
 
 class MultiChainRelayer:
@@ -618,7 +764,7 @@ class MultiChainRelayer:
         ledger: Optional[SqliteEscrowLedger] = None,
         qmc_release_callback: Optional[Callable[[SpokeLockEvent, TokenRoute, int], QmcSubmitResult]] = None,
         spoke_release_callback: Optional[Callable[[ChainSpokeConfig, TokenRoute, Dict[str, object]], Optional[SpokeSubmitResult]]] = None,
-        is_spoke_proof_used_fn: Optional[Callable[[ChainSpokeConfig, str], Optional[bool]]] = None,
+        is_spoke_proof_used_fn: Optional[Callable[[ChainSpokeConfig, str], Union[bool, VerifiedSpokeReceipt, None]]] = None,
         canonical_block_hash_fn: Optional[Callable[[str, int], Optional[str]]] = None,
     ) -> None:
         self.spokes = {k.lower(): v for k, v in spokes.items()}
@@ -633,7 +779,7 @@ class MultiChainRelayer:
         chain_key: str,
         pending_locks: Sequence[Dict[str, object]],
     ) -> Tuple[int, List[Dict[str, object]]]:
-        """Relay pending QMC locks to a spoke chain with persistent pending_confirmation tracking (N3)."""
+        """Relay pending QMC locks to a spoke chain (closes R3, R4, R5)."""
         cfg = self.spokes.get(chain_key.lower())
         if not cfg or not cfg.enabled:
             return 0, []
@@ -655,68 +801,146 @@ class MultiChainRelayer:
                 results.append({"bridge_id": bridge_id, "status": "already_credited"})
                 continue
 
+            # Check on-chain proof status if available
             if self.is_spoke_proof_used_fn is not None:
-                already_done = self.is_spoke_proof_used_fn(cfg, bridge_id)
-                if already_done is None:
+                used_check = self.is_spoke_proof_used_fn(cfg, bridge_id)
+                if used_check is None:
                     results.append({"bridge_id": bridge_id, "status": "rpc_unavailable"})
                     continue
-                if already_done:
-                    # N3 fix: if a prior pending_confirmation tx mined on-chain, credit it now exactly once!
-                    if prior == "pending_confirmation":
-                        st = self.ledger.record_outbound_relay(bridge_id, cfg.key, route.token_norm, route.origin, amount_raw, "confirmed_on_chain", confirmed=True)
+                if used_check is True or isinstance(used_check, VerifiedSpokeReceipt):
+                    rcpt_obj: Union[int, VerifiedSpokeReceipt] = (
+                        used_check if isinstance(used_check, VerifiedSpokeReceipt) else 1
+                    )
+                    st_val, reason = _validate_receipt_for_credit(cfg, amount_raw, rcpt_obj)
+                    if st_val == 1:
+                        # R3 Problem 2 fix: credits both pending_confirmation AND crash-before-record rows once!
+                        st = self.ledger.finalize_outbound_credited(
+                            bridge_id, cfg.key, route.token_norm, route.origin, amount_raw, "confirmed_on_chain"
+                        )
                         if st == "credited":
                             relayed_count += 1
-                        results.append({"bridge_id": bridge_id, "status": "reconciled_credited"})
+                        tag = "reconciled_credited" if prior == "pending_confirmation" else "recovered_on_chain_credited"
+                        results.append({"bridge_id": bridge_id, "status": tag})
                     else:
-                        results.append({"bridge_id": bridge_id, "status": "already_on_chain"})
+                        results.append({"bridge_id": bridge_id, "status": "receipt_verification_rejected", "reason": reason})
                     continue
+
+            # R3 Problem 1 fix: never re-submit duplicate spoke tx while pending_confirmation!
+            if prior == "pending_confirmation":
+                results.append({"bridge_id": bridge_id, "status": "already_pending_confirmation"})
+                continue
 
             if self.spoke_release_callback is None:
                 results.append({"bridge_id": bridge_id, "status": "no_callback"})
                 continue
 
-            res = self.spoke_release_callback(cfg, route, dict(lock))
-            if res and res.tx_hash and res.confirmed and int(res.receipt_status) == 1:
-                st = self.ledger.record_outbound_relay(bridge_id, cfg.key, route.token_norm, route.origin, amount_raw, res.tx_hash, confirmed=True)
-                if st == "credited":
-                    relayed_count += 1
-                results.append({"bridge_id": bridge_id, "status": "relayed_confirmed", "spoke_tx": res.tx_hash})
-            elif res and res.tx_hash:
-                self.ledger.record_outbound_relay(bridge_id, cfg.key, route.token_norm, route.origin, amount_raw, res.tx_hash, confirmed=False)
-                results.append({"bridge_id": bridge_id, "status": "pending_confirmation", "spoke_tx": res.tx_hash})
+            # R3 + R4 fix: reserve & validate spoke-origin backing BEFORE calling spoke_release_callback!
+            res_state, _ = self.ledger.reserve_outbound_relay(
+                bridge_id, cfg.key, route.token_norm, route.origin, amount_raw
+            )
+            if res_state == "insufficient_spoke_backing":
+                results.append({"bridge_id": bridge_id, "status": "rejected_insufficient_spoke_backing"})
+                continue
+            if res_state == "already_pending":
+                results.append({"bridge_id": bridge_id, "status": "already_pending_confirmation"})
+                continue
+            if res_state == "already_credited":
+                results.append({"bridge_id": bridge_id, "status": "already_credited"})
+                continue
+
+            try:
+                res = self.spoke_release_callback(cfg, route, dict(lock))
+                if res is not None and not isinstance(res, SpokeSubmitResult):
+                    raise TypeError(f"Expected Optional[SpokeSubmitResult], got {type(res).__name__}")
+                tx_hash_val = str(res.tx_hash or "").strip() if res is not None else ""
+                confirmed_val = bool(res.confirmed) if res is not None else False
+                rcpt_status_val = int(res.receipt_status) if res is not None else 0
+            except Exception as exc:
+                logger.error("Spoke submit error/malformed return for %s: %s (row stays pending_confirmation)", bridge_id, exc)
+                results.append({"bridge_id": bridge_id, "status": "pending_confirmation_unknown_error"})
+                continue
+
+            if res is None or not tx_hash_val:
+                # Definitive pre-broadcast failure (no tx_hash produced) -> roll back reservation cleanly
+                self.ledger.mark_outbound_failed(bridge_id, "failed_pre_broadcast")
+                results.append({"bridge_id": bridge_id, "status": "relay_failed_rolled_back"})
+                continue
+
+            self.ledger.update_outbound_tx(bridge_id, tx_hash_val)
+            if confirmed_val and rcpt_status_val == 1:
+                rcpt = VerifiedSpokeReceipt(
+                    receipt_status=1,
+                    emitter=res.emitter,
+                    verified_amount_raw=res.verified_amount_raw,
+                    finalized=res.finalized,
+                )
+                st_val, reason = _validate_receipt_for_credit(
+                    cfg, amount_raw, rcpt if cfg.require_verified_receipt else 1
+                )
+                if st_val == 1:
+                    st = self.ledger.finalize_outbound_credited(
+                        bridge_id, cfg.key, route.token_norm, route.origin, amount_raw, tx_hash_val
+                    )
+                    if st == "credited":
+                        relayed_count += 1
+                    results.append({"bridge_id": bridge_id, "status": "relayed_confirmed", "spoke_tx": tx_hash_val})
+                else:
+                    results.append({"bridge_id": bridge_id, "status": "pending_confirmation", "spoke_tx": tx_hash_val, "reason": reason})
+            elif confirmed_val and rcpt_status_val == 0:
+                self.ledger.mark_outbound_failed(bridge_id, "reverted")
+                results.append({"bridge_id": bridge_id, "status": "reverted", "spoke_tx": tx_hash_val})
             else:
-                results.append({"bridge_id": bridge_id, "status": "relay_failed"})
+                results.append({"bridge_id": bridge_id, "status": "pending_confirmation", "spoke_tx": tx_hash_val})
 
         return relayed_count, results
 
     def reconcile_outbound_relays(
         self,
         chain_key: str,
-        receipt_lookup_fn: Callable[[str], Optional[int]],
-    ) -> int:
-        """Confirm previously 'pending_confirmation' outbound relays once mined (N3).
-
-        receipt_lookup_fn(spoke_tx) returns 1 (success), 0 (reverted), or None (still pending).
-        """
+        receipt_lookup_fn: Callable[[str], Union[int, VerifiedSpokeReceipt, None]],
+    ) -> Tuple[int, List[Dict[str, object]]]:
+        """Reconcile 'pending_confirmation' outbound relays (credits status==1, marks status==0 'reverted', R3/R5)."""
         cfg = self.spokes.get(chain_key.lower())
         if not cfg:
-            return 0
+            return 0, []
         credited = 0
+        outcomes: List[Dict[str, object]] = []
         for row in self.ledger.get_pending_outbound_relays(cfg.key):
-            rcpt_status = receipt_lookup_fn(str(row["spoke_tx"]))
-            if rcpt_status == 1:
-                st = self.ledger.record_outbound_relay(
-                    str(row["bridge_id"]),
-                    cfg.key,
-                    str(row["token_addr"]),
-                    str(row["origin"]),
-                    int(row["amount_raw"]),
-                    str(row["spoke_tx"]),
-                    confirmed=True,
+            bid = str(row["bridge_id"])
+            stx = str(row["spoke_tx"] or "")
+            if not stx:
+                if self.is_spoke_proof_used_fn is not None:
+                    used_check = self.is_spoke_proof_used_fn(cfg, bid)
+                    if used_check is True or isinstance(used_check, VerifiedSpokeReceipt):
+                        rcpt_obj: Union[int, VerifiedSpokeReceipt] = (
+                            used_check if isinstance(used_check, VerifiedSpokeReceipt) else 1
+                        )
+                        st_val, reason = _validate_receipt_for_credit(cfg, int(row["amount_raw"]), rcpt_obj)
+                        if st_val == 1:
+                            st = self.ledger.finalize_outbound_credited(
+                                bid, cfg.key, str(row["token_addr"]), str(row["origin"]), int(row["amount_raw"]), "confirmed_on_chain"
+                            )
+                            if st == "credited":
+                                credited += 1
+                            outcomes.append({"bridge_id": bid, "action": "credited", "spoke_tx": "confirmed_on_chain"})
+                            continue
+                outcomes.append({"bridge_id": bid, "action": "missing_spoke_tx"})
+                continue
+            rcpt = receipt_lookup_fn(stx)
+            st_val, reason = _validate_receipt_for_credit(cfg, int(row["amount_raw"]), rcpt)
+            if st_val == 1:
+                st = self.ledger.finalize_outbound_credited(
+                    bid, cfg.key, str(row["token_addr"]), str(row["origin"]), int(row["amount_raw"]), stx
                 )
                 if st == "credited":
                     credited += 1
-        return credited
+                outcomes.append({"bridge_id": bid, "action": "credited", "spoke_tx": stx})
+            elif st_val == 0:
+                self.ledger.mark_outbound_failed(bid, "reverted")
+                outcomes.append({"bridge_id": bid, "action": "marked_reverted", "spoke_tx": stx})
+            else:
+                outcomes.append({"bridge_id": bid, "action": "still_pending", "reason": reason})
+        return credited, outcomes
 
     def process_spoke_to_qmc(
         self,
@@ -727,7 +951,7 @@ class MultiChainRelayer:
         finalized_block: Optional[int] = None,
         now: Optional[float] = None,
     ) -> Tuple[int, List[Dict[str, object]]]:
-        """Process finalized LockedToQMC events back onto QMC (fail-safe on unknown broadcast, N1/N2/N6)."""
+        """Process finalized LockedToQMC events back onto QMC (fail-safe on malformed/timeout callbacks, R2)."""
         cfg = self.spokes.get(chain_key.lower())
         if not cfg:
             return 0, []
@@ -754,31 +978,33 @@ class MultiChainRelayer:
                 continue
 
             if cfg.auto_release_on_qmc and self.qmc_release_callback is not None:
+                # R2 FIX: wrap BOTH callback invocation AND return-shape parsing in the ambiguous handler!
                 try:
                     sub = self.qmc_release_callback(ev, route, int(ev.amount_raw))
+                    if not isinstance(sub, QmcSubmitResult):
+                        raise TypeError(f"Expected QmcSubmitResult, got {type(sub).__name__}")
+                    sub_status = str(sub.status)
+                    sub_tx = str(sub.qmc_tx or "")
                 except Exception as exc:
-                    # N1 FIX: Exception/timeout is AMBIGUOUS — NEVER delete replay key!
-                    logger.error("Ambiguous QMC release error for %s: %s", ev.proof_id, exc)
+                    logger.error("Ambiguous QMC release error/return for %s: %s", ev.proof_id, exc)
                     self.ledger.mark_return_status(ev.proof_id, "submit_unknown")
                     results.append({"proof_id": ev.proof_id, "status": "submit_unknown_locked"})
                     continue
 
-                if sub.status == "confirmed" and sub.qmc_tx:
-                    self.ledger.mark_return_status(ev.proof_id, "released_on_qmc", qmc_tx=sub.qmc_tx)
+                if sub_status == "confirmed" and sub_tx:
+                    self.ledger.mark_return_status(ev.proof_id, "released_on_qmc", qmc_tx=sub_tx)
                     released_count += 1
                     results.append({
                         "proof_id": ev.proof_id,
                         "status": "released_on_qmc",
-                        "qmc_tx": sub.qmc_tx,
+                        "qmc_tx": sub_tx,
                         "qmc_asset": route.qmc_asset,
                         "amount_raw": int(ev.amount_raw),
                     })
-                elif sub.status == "pre_broadcast_rejected":
-                    # Definitive pre-broadcast rejection -> safe to roll back reservation
+                elif sub_status == "pre_broadcast_rejected":
                     self.ledger.rollback_return(ev.proof_id, allow_unknown=False)
                     results.append({"proof_id": ev.proof_id, "status": "pre_broadcast_rejected_rolled_back"})
                 else:
-                    # Unknown outcome -> keep replay key locked until reconcile_pending_returns()!
                     self.ledger.mark_return_status(ev.proof_id, "submit_unknown")
                     results.append({"proof_id": ev.proof_id, "status": "submit_unknown_locked"})
             else:
@@ -796,24 +1022,46 @@ class MultiChainRelayer:
         self,
         chain_key: str,
         lookup_qmc_release_fn: Callable[[str], Tuple[str, str]],
+        *,
+        min_reconcile_age_sec: Optional[float] = None,
+        now: Optional[float] = None,
     ) -> List[Dict[str, object]]:
-        """Reconcile crashed ('reserved') or timed-out ('submit_unknown') returns against QMC chain state (N1/N2).
+        """Reconcile crashed ('reserved') or timed-out ('submit_unknown') returns against QMC chain state (R1).
 
-        lookup_qmc_release_fn(proof_id) returns:
-          - ("found", qmc_tx_hash)     -> finalize as 'released_on_qmc' (zero double-release!)
-          - ("confirmed_absent", "")   -> definitively absent on QMC; safe rollback for clean retry
-          - ("pending", "")            -> still indeterminate; leave locked
+        Security requirements:
+          - 'confirmed_absent' is REJECTED until (now - max(broadcast_started_at, created_at)) >= min_age
+            (default 300s / ~10 QMC blocks) to prevent concurrent-worker races or lagging-RPC rollbacks.
+          - Production integration MUST also enforce an on-chain QMC nullifier on proof_id so a duplicate
+            submission is rejected by QMC L1 consensus regardless of relayer DB state.
         """
+        cfg = self.spokes.get(chain_key.lower())
+        min_age = float(
+            min_reconcile_age_sec
+            if min_reconcile_age_sec is not None
+            else (cfg.min_reconcile_age_sec if cfg else 300.0)
+        )
+        now_ts = time.time() if now is None else float(now)
+
         outcomes: List[Dict[str, object]] = []
         for row in self.ledger.get_unreconciled_returns(chain_key):
             pid = str(row["proof_id"])
+            ref_ts = max(float(row["broadcast_started_at"]), float(row["created_at"]))
+            age = now_ts - ref_ts
             state, qmc_tx = lookup_qmc_release_fn(pid)
             if state == "found" and qmc_tx:
                 self.ledger.mark_return_status(pid, "released_on_qmc", qmc_tx=qmc_tx)
                 outcomes.append({"proof_id": pid, "action": "finalized_found", "qmc_tx": qmc_tx})
             elif state == "confirmed_absent":
-                self.ledger.rollback_return(pid, allow_unknown=True)
-                outcomes.append({"proof_id": pid, "action": "rolled_back_for_retry"})
+                if age < min_age:
+                    outcomes.append({
+                        "proof_id": pid,
+                        "action": "grace_period_locked",
+                        "age_sec": round(age, 2),
+                        "min_age_sec": min_age,
+                    })
+                else:
+                    self.ledger.rollback_return(pid, allow_unknown=True)
+                    outcomes.append({"proof_id": pid, "action": "rolled_back_for_retry"})
             else:
                 outcomes.append({"proof_id": pid, "action": "still_locked"})
         return outcomes
