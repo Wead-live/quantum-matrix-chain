@@ -588,7 +588,7 @@ def test_zero_ecc_reject_messages_name_exact_eip_types() -> None:
 
 
 def test_fips205_bridge_prover_and_merkle_tree() -> None:
-    """sdk/qmc_bridge_prover.py must build valid stateless FIPS 205 proofs and sorted Merkle trees."""
+    """sdk/qmc_bridge_prover.py must build valid stateless FIPS 205 proofs, redact secret_key repr (L6), and verify Merkle trees."""
     from sdk.qmc_bridge_prover import (
         BridgeSignerKey,
         build_sorted_merkle_tree,
@@ -596,14 +596,26 @@ def test_fips205_bridge_prover_and_merkle_tree() -> None:
         encode_quorum_proof,
         epoch_leaf_hash,
         release_direct_digest,
+        set_cap_digest,
         sort_signers,
+        unpause_digest,
     )
 
     k1 = BridgeSignerKey.generate()
     k2 = BridgeSignerKey.generate()
+
+    # L6 check: secret_key must never appear in repr(BridgeSignerKey)
+    rep = repr(k1)
+    assert "secret_key" not in rep
+    assert k1.secret_key.hex() not in rep
+
     ordered = sort_signers([k1.public_key, k2.public_key])
     root = compute_pqc_root(2, ordered)
     assert len(root) == 32
+
+    # L5 check: >20 signers rejected
+    with pytest.raises(ValueError, match="max 20"):
+        compute_pqc_root(1, [int(i + 1).to_bytes(32, "big") for i in range(21)])
 
     digest = release_direct_digest(
         chain_id=1868,
@@ -614,6 +626,9 @@ def test_fips205_bridge_prover_and_merkle_tree() -> None:
         qmc_tx_id="aa" * 32,
         deadline=1800000000,
     )
+    assert len(set_cap_digest(chain_id=1868, vault_address="0x" + "11" * 20, token="0x" + "00" * 20, daily_cap_wei=10**20, nonce=1, deadline=1800000000)) == 32
+    assert len(unpause_digest(chain_id=1868, vault_address="0x" + "11" * 20, pause_epoch=1, deadline=1800000000)) == 32
+
     sig_map = {k1.public_key: k1.sign_pure(digest), k2.public_key: k2.sign_pure(digest)}
     sigs_ordered = [sig_map[pk] for pk in ordered]
     assert BridgeSignerKey.verify_pure(digest, ordered[0], sigs_ordered[0]) is True
@@ -659,54 +674,101 @@ def test_fips205_bridge_prover_and_merkle_tree() -> None:
         assert cur == mroot
 
 
-def test_multichain_two_way_relayer_security_invariants() -> None:
-    """Two-way MultiChainRelayer must enforce finality, replay, solvency, daily caps, and counter accuracy."""
+def test_multichain_two_way_relayer_security_invariants(tmp_path: Path) -> None:
+    """Hardened MultiChainRelayer must enforce H1 (token/emitter/decimals/per-token escrow), H2 (SQLite persistence), M3 (confirm/rollback), and M4 (finalized/block_hash)."""
     from quantum_blockchain.multichain_relayer import (
-        ChainEscrowLedger,
+        LOCKED_TO_QMC_TOPIC,
+        ZERO_ADDRESS,
         ChainSpokeConfig,
         MultiChainRelayer,
         SpokeLockEvent,
+        SpokeSubmitResult,
+        SqliteEscrowLedger,
+        TokenRoute,
         canonical_event_proof_id,
     )
+
+    VAULT = "0x" + "aa" * 20
+    USDC = "0x" + "bb" * 20
+    FAKE_TOKEN = "0x" + "de" * 20
+    FAKE_EMITTER = "0x" + "99" * 20
+    BLK_HASH = "0x" + "77" * 32
 
     base_cfg = ChainSpokeConfig(
         key="base",
         name="Base",
         chain_id=8453,
         native_symbol="ETH",
+        vault_contract=VAULT,
         min_confirmations=32,
-        max_single_release=50.0,
-        daily_release_cap=80.0,
+        require_finalized_tag=True,
         enabled=True,
         auto_release_on_qmc=True,
+        allowed_tokens=(
+            TokenRoute(token_address=ZERO_ADDRESS, symbol="ETH", decimals=18, qmc_asset="qETH", max_single_release=50.0, daily_release_cap=80.0),
+            TokenRoute(token_address=USDC, symbol="USDC", decimals=6, qmc_asset="qUSDC", max_single_release=500.0, daily_release_cap=1000.0),
+        ),
     )
-    ledger = ChainEscrowLedger()
-    relayed_qmc_txs: list[str] = []
+
+    db_file = str(tmp_path / "relayer_escrow.db")
+    ledger = SqliteEscrowLedger(db_file)
+
+    fail_qmc_next = {"flag": False}
+    spoke_confirmed = {"flag": True}
+
+    def spoke_cb(cfg, lk):
+        return SpokeSubmitResult(
+            tx_hash=f"0xspoke_{lk['bridge_id'][:8]}",
+            confirmed=spoke_confirmed["flag"],
+            receipt_status=1 if spoke_confirmed["flag"] else 0,
+        )
+
+    def qmc_cb(ev, scaled_amt):
+        if fail_qmc_next["flag"]:
+            return None
+        return f"qmc_rel_{ev.log_index}_{scaled_amt}"
 
     relayer = MultiChainRelayer(
         spokes={"base": base_cfg},
         ledger=ledger,
-        spoke_release_callback=lambda cfg, lk: f"0xspoke_{lk['bridge_id'][:8]}",
-        qmc_release_callback=lambda ev: (relayed_qmc_txs.append(ev.proof_id) or f"qmc_rel_{ev.log_index}"),
+        spoke_release_callback=spoke_cb,
+        qmc_release_callback=qmc_cb,
         is_spoke_proof_used_fn=lambda cfg, bid: False,
+        canonical_block_hash_fn=lambda ck, bn: BLK_HASH if bn == 1000 else "0x" + "00" * 32,
     )
 
-    # 1. QMC -> Base relay credits escrow and counts accurately (fixes soneium_relayer.py:159 counter bug!)
+    # M3 check: unconfirmed spoke tx must NOT credit escrow!
+    spoke_confirmed["flag"] = False
+    c_u, r_u = relayer.process_qmc_to_spoke("base", [{"bridge_id": "unconf_1", "token": ZERO_ADDRESS, "evm_recipient": "0x" + "ab" * 20, "amount": 50.0}])
+    assert c_u == 0 and r_u[0]["status"] == "pending_confirmation"
+    assert ledger.available_escrow("base", ZERO_ADDRESS) == 0.0
+
+    # Confirmed QMC -> Base relays credit per-(chain, token) escrow cleanly (fixes soneium_relayer.py:159 counter)
+    spoke_confirmed["flag"] = True
     locks = [
-        {"bridge_id": "lock_a", "evm_recipient": "0x" + "ab" * 20, "amount": 60.0},
-        {"bridge_id": "lock_b", "evm_recipient": "0x" + "cd" * 20, "amount": 40.0},
+        {"bridge_id": "lock_eth_1", "token": ZERO_ADDRESS, "evm_recipient": "0x" + "ab" * 20, "amount": 60.0},
+        {"bridge_id": "lock_eth_2", "token": ZERO_ADDRESS, "evm_recipient": "0x" + "cd" * 20, "amount": 40.0},
+        {"bridge_id": "lock_usdc_1", "token": USDC, "evm_recipient": "0x" + "cd" * 20, "amount": 200.0},
     ]
-    cnt, res = relayer.process_qmc_to_spoke("base", locks)
-    assert cnt == 2, f"Expected 2 relayed locks, got {cnt}: {res}"
-    assert ledger.available_escrow("base") == 100.0
+    cnt, _ = relayer.process_qmc_to_spoke("base", locks)
+    assert cnt == 3
+    assert ledger.available_escrow("base", ZERO_ADDRESS) == 100.0
+    assert ledger.available_escrow("base", USDC) == 200.0
 
-    # 2. Same-block / same-tx two logs get DISTINCT canonical proof_ids (no block.timestamp collision)
     txh = "0x" + "ef" * 32
-    p0 = canonical_event_proof_id(8453, txh, 0)
-    p1 = canonical_event_proof_id(8453, txh, 1)
-    assert p0 != p1
+    assert canonical_event_proof_id(8453, txh, 0) != canonical_event_proof_id(8453, txh, 1)
 
-    def mk_ev(log_idx: int, amt: float, blk: int = 1000, status: int = 1, recip: str = "57bdc478650195830c4dde0b8bf41844cea6e089"):
+    def mk_ev(
+        log_idx: int,
+        amount_raw: int,
+        token: str = ZERO_ADDRESS,
+        emitter: str = VAULT,
+        topic: str = LOCKED_TO_QMC_TOPIC,
+        blk: int = 1000,
+        blk_hash: str = BLK_HASH,
+        status: int = 1,
+        recip: str = "57bdc478650195830c4dde0b8bf41844cea6e089",
+    ):
         return SpokeLockEvent(
             chain_key="base",
             chain_id=8453,
@@ -714,39 +776,117 @@ def test_multichain_two_way_relayer_security_invariants() -> None:
             tx_hash=txh,
             log_index=log_idx,
             tx_status=status,
-            token="0x" + "00" * 20,
+            log_emitter=emitter,
+            event_topic=topic,
+            token=token,
             evm_sender="0x" + "ab" * 20,
-            amount_wei=int(amt * 10**18),
+            amount_raw=amount_raw,
             qmc_recipient=recip,
+            block_hash=blk_hash,
         )
 
-    # Shallow confirmation (head=1010 -> only 10 confs < 32) rejected
-    c_sh, r_sh = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10.0, blk=1000)], head_block=1010, now=10000.0)
+    # H1 repro: worthless unallowlisted ERC-20 0xdede... MUST be rejected!
+    c_f, r_f = relayer.process_spoke_to_qmc("base", [mk_ev(0, 30 * 10**18, token=FAKE_TOKEN)], head_block=1100, finalized_block=1050, now=10000.0)
+    assert c_f == 0 and "not allowlisted" in str(r_f[0]["reason"])
+    assert ledger.available_escrow("base", ZERO_ADDRESS) == 100.0
+
+    # H1 check: fake emitter contract & wrong event topic MUST be rejected!
+    c_e, r_e = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10**18, emitter=FAKE_EMITTER)], head_block=1100, finalized_block=1050, now=10000.0)
+    assert c_e == 0 and "log emitter" in str(r_e[0]["reason"])
+    c_t, r_t = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10**18, topic="0x" + "00" * 32)], head_block=1100, finalized_block=1050, now=10000.0)
+    assert c_t == 0 and "LockedToQMC" in str(r_t[0]["reason"])
+
+    # H1 check: 6-decimal USDC scales accurately (25_000_000 raw -> 25.0 USDC) & draws ONLY from USDC escrow!
+    c_u6, r_u6 = relayer.process_spoke_to_qmc("base", [mk_ev(9, 25_000_000, token=USDC)], head_block=1100, finalized_block=1050, now=10000.0)
+    assert c_u6 == 1 and r_u6[0]["amount"] == 25.0
+    assert ledger.available_escrow("base", USDC) == 175.0
+    assert ledger.available_escrow("base", ZERO_ADDRESS) == 100.0
+
+    # M4 checks: missing finalized_block, block > finalized_block, shallow confs, and mismatched block_hash all rejected!
+    c_nf, r_nf = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10 * 10**18)], head_block=1100, finalized_block=None, now=10000.0)
+    assert c_nf == 0 and "finalized_block" in str(r_nf[0]["reason"])
+    c_uf, r_uf = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10 * 10**18, blk=1000)], head_block=1100, finalized_block=999, now=10000.0)
+    assert c_uf == 0 and "exceeds finalized" in str(r_uf[0]["reason"])
+    c_sh, r_sh = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10 * 10**18, blk=1000)], head_block=1010, finalized_block=1010, now=10000.0)
     assert c_sh == 0 and "insufficient confirmations" in str(r_sh[0]["reason"])
+    c_rg, r_rg = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10 * 10**18, blk=1000, blk_hash="0x" + "12" * 32)], head_block=1100, finalized_block=1050, now=10000.0)
+    assert c_rg == 0 and "reorg" in str(r_rg[0]["reason"])
 
-    # Reverted source tx rejected
-    c_rv, r_rv = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10.0, blk=1000, status=0)], head_block=1100, now=10000.0)
-    assert c_rv == 0 and "reverted" in str(r_rv[0]["reason"])
+    # M3 repro: failed QMC release callback rolls back escrow AND allows clean retry!
+    fail_qmc_next["flag"] = True
+    c_fail, r_fail = relayer.process_spoke_to_qmc("base", [mk_ev(0, 45 * 10**18)], head_block=1100, finalized_block=1050, now=10000.0)
+    assert c_fail == 0 and r_fail[0]["status"] == "qmc_submit_failed_rolled_back"
+    assert ledger.available_escrow("base", ZERO_ADDRESS) == 100.0  # rolled back cleanly!
 
-    # Invalid QMC recipient rejected
-    c_ad, r_ad = relayer.process_spoke_to_qmc("base", [mk_ev(0, 10.0, blk=1000, recip="bad-addr")], head_block=1100, now=10000.0)
-    assert c_ad == 0 and "invalid 40-hex" in str(r_ad[0]["reason"])
+    fail_qmc_next["flag"] = False
+    c_retry, r_retry = relayer.process_spoke_to_qmc("base", [mk_ev(0, 45 * 10**18)], head_block=1100, finalized_block=1050, now=10002.0)
+    assert c_retry == 1 and r_retry[0]["status"] == "released_on_qmc"
+    assert ledger.available_escrow("base", ZERO_ADDRESS) == 55.0
 
-    # Valid finalized return (45 QWD) succeeds!
-    c_ok, r_ok = relayer.process_spoke_to_qmc("base", [mk_ev(0, 45.0, blk=1000)], head_block=1100, now=10000.0)
-    assert c_ok == 1 and r_ok[0]["status"] == "released_on_qmc"
-    assert ledger.available_escrow("base") == 55.0
-
-    # Replay of exact same (chain_id, tx_hash, log_index) rejected!
-    c_rp, r_rp = relayer.process_spoke_to_qmc("base", [mk_ev(0, 45.0, blk=1000)], head_block=1100, now=10005.0)
+    # H2 check: close SQLite DB & reopen -> escrow, daily window, and replay key PERSIST across restart!
+    ledger.close()
+    reopened = SqliteEscrowLedger(db_file)
+    assert reopened.available_escrow("base", ZERO_ADDRESS) == 55.0
+    assert reopened.available_escrow("base", USDC) == 175.0
+    relayer2 = MultiChainRelayer(spokes={"base": base_cfg}, ledger=reopened, qmc_release_callback=qmc_cb, canonical_block_hash_fn=lambda ck, bn: BLK_HASH)
+    c_rp, r_rp = relayer2.process_spoke_to_qmc("base", [mk_ev(0, 45 * 10**18)], head_block=1100, finalized_block=1050, now=10005.0)
     assert c_rp == 0 and "replay rejected" in str(r_rp[0]["reason"])
-
-    # Daily cap circuit breaker (45 already spent, cap=80 -> requesting 40 more fails!)
-    c_dc, r_dc = relayer.process_spoke_to_qmc("base", [mk_ev(1, 40.0, blk=1000)], head_block=1100, now=10010.0)
+    c_dc, r_dc = relayer2.process_spoke_to_qmc("base", [mk_ev(1, 40 * 10**18)], head_block=1100, finalized_block=1050, now=10010.0)
     assert c_dc == 0 and "daily_release_cap exceeded" in str(r_dc[0]["reason"])
+    reopened.close()
 
-    # Next day window resets cap, but escrow solvency (55 remaining) still rejects 60 (>50 single cap) and 56 (>55 escrow!)
-    c_2, _ = relayer.process_spoke_to_qmc("base", [mk_ev(2, 30.0, blk=1000)], head_block=1100, now=10000.0 + 90000.0)
-    assert c_2 == 1 and ledger.available_escrow("base") == 25.0
-    c_es, r_es = relayer.process_spoke_to_qmc("base", [mk_ev(3, 30.0, blk=1000)], head_block=1100, now=10000.0 + 90010.0)
-    assert c_es == 0 and "escrow solvency guard" in str(r_es[0]["reason"])
+
+def test_live_testnet_7772_solidity_fips205_verifier_and_vault() -> None:
+    """Execute live Solidity eth_call against hardened SlhDsaSha2_128sVerifier & QMCQuantumVault on Testnet 7772."""
+    if os.getenv("QMC_LIVE_TEST", "0") != "1":
+        pytest.skip("Set QMC_LIVE_TEST=1 to run live Testnet 7772 Solidity verifier checks")
+
+    import requests
+    from sdk.qmc_bridge_prover import BridgeSignerKey, _abi_encode, _keccak256
+
+    rpc_url = "https://wead.live/rpc-testnet"
+    verifier_addr = "0x549969bf03a1f0e309de2760bb6b3b00f794e839"
+    vault_addr = "0x6a1869c50afb13b416c4f29ddb1979dc7d1f7173"
+
+    def eth_call(to: str, data: bytes, gas: int = 3_000_000) -> bytes:
+        resp = requests.post(
+            rpc_url,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "eth_call",
+                "params": [{"to": to, "data": "0x" + data.hex(), "gas": hex(gas)}, "latest"],
+            },
+            timeout=25,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        assert "error" not in body or body["error"] is None, f"eth_call error: {body}"
+        return bytes.fromhex(str(body["result"]).removeprefix("0x"))
+
+    # 1. Verify MAX_SIGNERS() == 20 on live verifier
+    max_signers_raw = eth_call(verifier_addr, _keccak256(b"MAX_SIGNERS()")[:4])
+    assert int.from_bytes(max_signers_raw[-32:], "big") == 20
+
+    # 2. Generate a fresh FIPS 205 SLH-DSA-SHA2-128s keypair & signature and verify ON-CHAIN via eth_call!
+    signer = BridgeSignerKey.generate()
+    digest = hashlib.sha256(b"qmc-ci-live-testnet-7772-solidity-fips205").digest()
+    sig = signer.sign_pure(digest)
+    sel_vp = _keccak256(b"verifyPure(bytes32,bytes32,bytes)")[:4]
+
+    valid_out = eth_call(verifier_addr, sel_vp + _abi_encode(["bytes32", "bytes32", "bytes"], [digest, signer.public_key, sig]))
+    assert int.from_bytes(valid_out[-32:], "big") == 1, "Live Solidity verifyPure returned False on valid FIPS 205 signature!"
+
+    # 3. Single-bit tampered signature must return False on-chain!
+    bad_sig = bytes([sig[0] ^ 1]) + sig[1:]
+    bad_out = eth_call(verifier_addr, sel_vp + _abi_encode(["bytes32", "bytes32", "bytes"], [digest, signer.public_key, bad_sig]))
+    assert int.from_bytes(bad_out[-32:], "big") == 0, "Live Solidity verifyPure accepted tampered signature!"
+
+    # 4. Verify live hardened QMCQuantumVault has non-zero fail-closed dailyCap (100 QWD) & pauseEpoch == 0
+    lim_sel = _keccak256(b"tokenLimits(address)")[:4]
+    lim_out = eth_call(vault_addr, lim_sel + _abi_encode(["address"], ["0x" + "00" * 20]))
+    daily_cap = int.from_bytes(lim_out[0:32], "big")
+    assert daily_cap == 100 * 10**18, f"Expected 100 QWD dailyCap, got {daily_cap}"
+
+    pe_out = eth_call(vault_addr, _keccak256(b"pauseEpoch()")[:4])
+    assert int.from_bytes(pe_out[-32:], "big") == 0

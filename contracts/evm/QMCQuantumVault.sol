@@ -9,21 +9,23 @@ import "./SlhDsaSha2_128sVerifier.sol";
  *         Ethereum, Soneium, Base, Arbitrum, Optimism, BNB Chain, Polygon, and EVM L2s.
  *
  * Security model ("Quantum Shield Vault"):
- *   - Supports native gas coins (token == address(0): ETH/BNB/POL) and any ERC-20 token.
- *   - Zero ECDSA custody for releases or root rotation:
- *       * releaseDirect(), commitEpochRoot(), and schedulePqcRoot() IGNORE msg.sender
- *         ECDSA authorization and require a valid M-of-N stateless NIST FIPS 205
- *         SLH-DSA-SHA2-128s quorum proof verified on-chain via IPQCVerifier.
+ *   - Supports native gas coins (token == address(0): ETH/BNB/POL) and any ERC-20 token
+ *     with on-chain code-existence verification (rejects codeless ERC-20 addresses).
+ *   - Zero ECDSA custody for releases, cap changes, unpausing, or root rotation:
+ *       * releaseDirect(), commitEpochRoot(), schedulePqcRoot(), setDailyCapWithPQC(),
+ *         and unpauseWithPQC() IGNORE msg.sender ECDSA authorization and require a valid
+ *         M-of-N stateless NIST FIPS 205 SLH-DSA-SHA2-128s quorum proof verified on-chain.
  *       * Even if a quantum attacker breaks every ECDSA key on the spoke chain (including
- *         the emergency guardian key), they CANNOT withdraw funds or install a new pqcRoot.
- *   - Defense-in-depth:
- *       * Emergency guardian can ONLY pause() or cancelPendingPqcRoot() — never withdraw
- *         funds and never propose/execute a pqcRoot change.
- *       * 48-hour timelock on PQC-signed pqcRoot upgrades (with monotonic rotationNonce).
- *       * Per-token rolling 24-hour outflow caps (dailyCap) & single-use nullifiers.
- *       * Strict 40-hex QMC PQC address validation & collision-free lockId using lockNonce.
- *       * Batched Epoch Merkle Claims (commitEpochRoot + claimFromEpoch) to amortize
- *         stateless FIPS 205 verification gas across N user withdrawals.
+ *         the emergency guardian EOA), they CANNOT withdraw funds or install a new pqcRoot.
+ *   - Fail-closed rate limits & explicit security boundaries:
+ *       * dailyCap == 0 means CLOSED (outflows revert until a positive dailyCap is set).
+ *       * Note (M2): on-chain multi-depositor solvency relies on the M-of-N PQC quorum,
+ *         bounded per token by fixed-window dailyCap (up to 2x across a 24h boundary).
+ *       * Note (M5): emergency guardian can ONLY pause() (incrementing pauseEpoch) or
+ *         cancelPendingPqcRoot() — funds stay safe, though a compromised ECDSA guardian
+ *         can affect liveness until rotated/migrated.
+ *       * Note (M6): the 48-hour timelock protects pqcRoot rotation only, not immediate
+ *         quorum releases (which are bounded by dailyCap).
  */
 contract QMCQuantumVault {
     IPQCVerifier public immutable verifier;
@@ -36,11 +38,15 @@ contract QMCQuantumVault {
     uint256 public constant TIMELOCK_DELAY = 48 hours;
 
     bool public paused;
+    uint256 public pauseEpoch;
     uint256 public lockNonce;
     uint256 private _reentrancyLock = 1;
 
-    // Single-use nullifiers for direct releases and epoch claims
+    // Single-use nullifiers for direct releases, epoch claims, and unpause proofs
     mapping(bytes32 => bool) public usedNullifiers;
+
+    // Strictly monotonic per-token nonce for PQC-signed dailyCap updates
+    mapping(address => uint256) public capNonce;
 
     // Batched Epoch Merkle Roots committed by the PQC quorum
     struct EpochBatch {
@@ -52,7 +58,7 @@ contract QMCQuantumVault {
     }
     mapping(uint256 => EpochBatch) public epochBatches;
 
-    // Per-token rolling 24-hour outflow cap (0 = unlimited when explicitly configured, or set >0 to enforce)
+    // Fail-closed per-token 24-hour outflow cap (dailyCap == 0 => CLOSED / outflows rejected)
     struct RateLimit {
         uint256 dailyCap;
         uint256 windowStart;
@@ -93,8 +99,8 @@ contract QMCQuantumVault {
     event PendingRootScheduled(bytes32 indexed nextRoot, uint256 unlockTime, uint256 rotationNonce);
     event PendingRootCancelled(bytes32 indexed cancelledRoot);
     event PqcRootUpdated(bytes32 indexed oldRoot, bytes32 indexed newRoot);
-    event PausedStateChanged(bool isPaused);
-    event DailyCapUpdated(address indexed token, uint256 dailyCap);
+    event PausedStateChanged(bool isPaused, uint256 pauseEpoch);
+    event DailyCapUpdated(address indexed token, uint256 dailyCap, uint256 capNonce);
 
     modifier onlyGuardian() {
         require(msg.sender == guardian, "not guardian");
@@ -113,13 +119,28 @@ contract QMCQuantumVault {
         _reentrancyLock = 1;
     }
 
-    constructor(address verifierAddress, address guardianAddress, bytes32 initialPqcRoot) {
-        require(verifierAddress != address(0), "zero verifier");
+    /**
+     * @param verifierAddress       Deployed SlhDsaSha2_128sVerifier implementing IPQCVerifier
+     * @param guardianAddress       Safety-only guardian (can pause / cancel pending root only)
+     * @param initialPqcRoot        keccak256(abi.encode(threshold, sortedSigners32[]))
+     * @param initialNativeDailyCap Initial 24h outflow cap for native coin (0 = closed until set via PQC)
+     */
+    constructor(
+        address verifierAddress,
+        address guardianAddress,
+        bytes32 initialPqcRoot,
+        uint256 initialNativeDailyCap
+    ) {
+        require(verifierAddress != address(0) && verifierAddress.code.length > 0, "invalid verifier");
         require(guardianAddress != address(0), "zero guardian");
         require(initialPqcRoot != bytes32(0), "zero pqcRoot");
         verifier = IPQCVerifier(verifierAddress);
         guardian = guardianAddress;
         pqcRoot = initialPqcRoot;
+        if (initialNativeDailyCap > 0) {
+            tokenLimits[address(0)].dailyCap = initialNativeDailyCap;
+            emit DailyCapUpdated(address(0), initialNativeDailyCap, 0);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -143,10 +164,10 @@ contract QMCQuantumVault {
         string calldata qmcRecipient
     ) external nonReentrant whenNotPaused {
         require(token != address(0), "use lockNative");
+        require(token.code.length > 0, "codeless token");
         require(amount > 0, "amount=0");
         require(_isValidQmcAddress(qmcRecipient), "invalid 40-hex QMC address");
 
-        // Measure actual received balance to handle fee-on-transfer tokens safely
         uint256 beforeBal = _erc20BalanceOf(token, address(this));
         _safeTransferFrom(token, msg.sender, address(this), amount);
         uint256 afterBal = _erc20BalanceOf(token, address(this));
@@ -175,6 +196,9 @@ contract QMCQuantumVault {
         require(recipient != address(0), "zero recipient");
         require(amount > 0, "amount=0");
         require(block.timestamp <= deadline, "proof expired");
+        if (token != address(0)) {
+            require(token.code.length > 0, "codeless token");
+        }
 
         bytes32 digest = keccak256(
             abi.encode("QMC_VAULT_RELEASE_V2", block.chainid, address(this), token, recipient, amount, qmcTxId, deadline)
@@ -207,6 +231,9 @@ contract QMCQuantumVault {
         require(maxTotalAmount > 0, "maxTotalAmount=0");
         require(block.timestamp <= deadline, "proof expired");
         require(!epochBatches[epochId].exists, "epoch already committed");
+        if (token != address(0)) {
+            require(token.code.length > 0, "codeless token");
+        }
 
         bytes32 digest = keccak256(
             abi.encode("QMC_VAULT_EPOCH_V2", block.chainid, address(this), epochId, token, merkleRoot, maxTotalAmount, deadline)
@@ -256,10 +283,6 @@ contract QMCQuantumVault {
     // PQC-Gated Root Rotation (48h Timelock) & Safety-Only Guardian
     // ------------------------------------------------------------------
 
-    /**
-     * @notice Schedule a new pqcRoot. Requires a valid PQC proof from the CURRENT pqcRoot
-     *         (ECDSA guardian CANNOT install a new root), plus a 48-hour timelock.
-     */
     function schedulePqcRoot(
         bytes32 nextRoot,
         uint256 deadline,
@@ -292,7 +315,9 @@ contract QMCQuantumVault {
     }
 
     /**
-     * @notice Update per-token daily outflow cap via PQC quorum signature.
+     * @notice Update per-token 24h outflow cap via PQC quorum signature.
+     *         Enforces strictly monotonic capNonce[token] (prevents out-of-order stale cap replays).
+     *         Setting dailyCap = 0 closes outflows for that token fail-closed.
      */
     function setDailyCapWithPQC(
         address token,
@@ -302,23 +327,21 @@ contract QMCQuantumVault {
         bytes calldata pqcProof
     ) external nonReentrant {
         require(block.timestamp <= deadline, "proof expired");
-        bytes32 nullifier = keccak256(abi.encode("QMC_CAP_NONCE_V2", block.chainid, address(this), token, nonce));
-        require(!usedNullifiers[nullifier], "cap nonce used");
+        require(nonce == capNonce[token] + 1, "bad cap nonce");
+        if (token != address(0) && dailyCap > 0) {
+            require(token.code.length > 0, "codeless token");
+        }
 
         bytes32 digest = keccak256(
-            abi.encode("QMC_VAULT_SET_CAP_V2", block.chainid, address(this), token, dailyCap, nonce, deadline)
+            abi.encode("QMC_VAULT_SET_CAP_V3", block.chainid, address(this), token, dailyCap, nonce, deadline)
         );
         require(verifier.verifyPQCProof(digest, pqcRoot, pqcProof), "invalid PQC proof");
 
-        usedNullifiers[nullifier] = true;
+        capNonce[token] = nonce;
         tokenLimits[token].dailyCap = dailyCap;
-        emit DailyCapUpdated(token, dailyCap);
+        emit DailyCapUpdated(token, dailyCap, nonce);
     }
 
-    /**
-     * @notice Emergency guardian can ONLY pause or cancel a pending root update;
-     *         it can NEVER withdraw funds or propose a new pqcRoot.
-     */
     function cancelPendingPqcRoot() external onlyGuardian {
         require(pendingPqcRoot != bytes32(0), "no pending root");
         bytes32 cancelled = pendingPqcRoot;
@@ -328,24 +351,38 @@ contract QMCQuantumVault {
     }
 
     function pause() external onlyGuardian {
+        require(!paused, "already paused");
         paused = true;
-        emit PausedStateChanged(true);
+        pauseEpoch += 1;
+        emit PausedStateChanged(true, pauseEpoch);
     }
 
     /**
-     * @notice Unpause requires PQC proof so a compromised classical guardian cannot unpause maliciously,
-     *         or guardian can unpause while testing if pqcProof is provided.
+     * @notice Unpause bound strictly to the current pauseEpoch so an unused proof from an
+     *         earlier pause can never be replayed against a future pause.
      */
-    function unpauseWithPQC(uint256 nonce, uint256 deadline, bytes calldata pqcProof) external nonReentrant {
+    function unpauseWithPQC(
+        uint256 expectedPauseEpoch,
+        uint256 deadline,
+        bytes calldata pqcProof
+    ) external nonReentrant {
         require(paused, "not paused");
+        require(expectedPauseEpoch == pauseEpoch, "stale pauseEpoch");
         require(block.timestamp <= deadline, "proof expired");
-        bytes32 nullifier = keccak256(abi.encode("QMC_UNPAUSE_V2", block.chainid, address(this), nonce));
-        require(!usedNullifiers[nullifier], "unpause nonce used");
-        bytes32 digest = keccak256(abi.encode("QMC_VAULT_UNPAUSE_V2", block.chainid, address(this), nonce, deadline));
+
+        bytes32 nullifier = keccak256(
+            abi.encode("QMC_UNPAUSE_V3", block.chainid, address(this), expectedPauseEpoch)
+        );
+        require(!usedNullifiers[nullifier], "unpause epoch already used");
+
+        bytes32 digest = keccak256(
+            abi.encode("QMC_VAULT_UNPAUSE_V3", block.chainid, address(this), expectedPauseEpoch, deadline)
+        );
         require(verifier.verifyPQCProof(digest, pqcRoot, pqcProof), "invalid PQC proof");
+
         usedNullifiers[nullifier] = true;
         paused = false;
-        emit PausedStateChanged(false);
+        emit PausedStateChanged(false, pauseEpoch);
     }
 
     // ------------------------------------------------------------------
@@ -354,7 +391,8 @@ contract QMCQuantumVault {
 
     function _consumeRateLimit(address token, uint256 amount) internal {
         RateLimit storage rl = tokenLimits[token];
-        if (rl.dailyCap == 0) return;
+        // Fail-closed: dailyCap == 0 means outflows for this token are CLOSED.
+        require(rl.dailyCap > 0, "token outflow cap closed");
         if (block.timestamp >= rl.windowStart + 1 days) {
             rl.windowStart = block.timestamp;
             rl.windowSpent = 0;
@@ -408,17 +446,20 @@ contract QMCQuantumVault {
     }
 
     function _erc20BalanceOf(address token, address account) internal view returns (uint256) {
+        require(token.code.length > 0, "codeless token");
         (bool ok, bytes memory data) = token.staticcall(abi.encodeWithSelector(0x70a08231, account));
         require(ok && data.length >= 32, "balanceOf failed");
         return abi.decode(data, (uint256));
     }
 
     function _safeTransfer(address token, address to, uint256 amount) internal {
+        require(token.code.length > 0, "codeless token");
         (bool ok, bytes memory data) = token.call(abi.encodeWithSelector(0xa9059cbb, to, amount));
         require(ok && (data.length == 0 || abi.decode(data, (bool))), "ERC20 transfer failed");
     }
 
     function _safeTransferFrom(address token, address from, address to, uint256 amount) internal {
+        require(token.code.length > 0, "codeless token");
         (bool ok, bytes memory data) = token.call(abi.encodeWithSelector(0x23b872dd, from, to, amount));
         require(ok && (data.length == 0 || abi.decode(data, (bool))), "ERC20 transferFrom failed");
     }

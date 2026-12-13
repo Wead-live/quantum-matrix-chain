@@ -36,7 +36,7 @@ interface IPQCVerifier {
  */
 contract SlhDsaSha2_128sVerifier is IPQCVerifier {
     uint256 public constant SIG_LEN = 7856;
-    uint256 public constant MAX_SIGNERS = 32;
+    uint256 public constant MAX_SIGNERS = 20;
 
     // FIPS 205 ADRS type constants
     uint256 private constant TYPE_WOTS_HASH = 0;
@@ -97,6 +97,8 @@ contract SlhDsaSha2_128sVerifier is IPQCVerifier {
     /**
      * @notice IPQCVerifier entry point: verify an M-of-N quorum of distinct SLH-DSA-SHA2-128s
      *         (FIPS 205 Pure-mode) signatures against pqcRoot.
+     *         Note: malformed ABI-encoded proof payloads revert fail-closed during abi.decode;
+     *         well-formed invalid proofs return false.
      */
     function verifyPQCProof(
         bytes32 digest,

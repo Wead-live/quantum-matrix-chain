@@ -1,77 +1,78 @@
-# QMC Quantum Shield Vault & Multi-Chain Two-Way Bridge Architecture
+# QMC Quantum Shield Vault & Multi-Chain Two-Way Relayer Library
 
-This specification covers the **stateless NIST FIPS 205 (`SLH-DSA-SHA2-128s`) on-chain EVM verifier**, **multi-asset `QMCQuantumVault.sol`**, and **two-way `MultiChainRelayer`** designed to connect Quantum Matrix Chain (`7771` / Testnet `7772`) with EVM spoke chains (**Soneium, Base, Arbitrum, Optimism, BNB Chain, Polygon, Ethereum**).
+This specification covers QMC's **stateless NIST FIPS 205 (`SLH-DSA-SHA2-128s`) on-chain EVM verifier**, **multi-asset `QMCQuantumVault.sol`**, and **staged SQLite-persisted `MultiChainRelayer` policy library**, designed to connect Quantum Matrix Chain (`7771` / Testnet `7772`) with EVM spoke chains (**Soneium, Base, Arbitrum, Optimism, BNB Chain, Polygon, Ethereum**).
 
-> **Deployment Status & Honesty Boundary:**
-> - **Mainnet (`7771`) and live Soneium (`1868`) remain UNCHANGED** pending independent external security review/audit.
-> - **What `QMCQuantumVault` protects:** Assets locked inside `QMCQuantumVault` on any EVM spoke chain are protected against **ECDSA (`secp256k1`) private-key theft** today—even if a quantum attacker breaks every ECDSA key on the spoke chain (including the emergency guardian EOA), they **cannot** withdraw funds or rotate `pqcRoot`.
-> - **What it does NOT protect:** It does not upgrade the underlying validator/sequencer consensus of external chains (e.g., Ethereum BLS12-381 or L2 sequencers); full Zero-ECC consensus + execution lives natively on QMC L1 (`7771`).
+> **Deployment Status & Security Boundaries (Read First):**
+> - **Live today:** `SlhDsaSha2_128sVerifier.sol` and `QMCQuantumVault.sol` are deployed and verified on **QMC Testnet (`7772`)** (`0x5499…e839` / `0x6a18…7173`).
+> - **NOT live on Mainnet:** Mainnet (`7771`) and live Soneium (`1868`) remain **unchanged** pending external security review/audit. `quantum_blockchain/multichain_relayer.py` is a **staged policy & SQLite persistence library** (not yet wired to a live mainnet daemon).
+> - **What `QMCQuantumVault` protects:** Assets locked inside `QMCQuantumVault` on an EVM spoke chain have **no ECDSA withdrawal or root-rotation path**—even if a quantum attacker breaks every ECDSA key on the spoke chain (including the emergency guardian EOA), they cannot withdraw funds or install a new `pqcRoot`.
+> - **Explicit limits & trust assumptions:**
+>   - **External chain consensus:** Does not upgrade external L1/L2 consensus (e.g., Ethereum BLS12-381 or L2 sequencers); full Zero-ECC consensus + execution lives natively on QMC L1 (`7771`).
+>   - **Multi-depositor solvency (M2):** On-chain custody across multiple depositors relies on the M-of-N PQC quorum, bounded per token by fail-closed `dailyCap`.
+>   - **Timelock scope (M6):** The 48-hour timelock protects `pqcRoot` rotation only—it does not delay immediate quorum-signed releases (which are bounded by per-token `dailyCap`).
+>   - **Guardian liveness boundary (M5):** On classical EVM spoke chains, the emergency `guardian` is an ECDSA address that can only `pause()` (incrementing `pauseEpoch`) or `cancelPendingPqcRoot()`. Funds stay safe, though a compromised ECDSA guardian can impact liveness until migrated.
 
 ---
 
 ## 1. Why Stateless NIST FIPS 205 (`SLH-DSA-SHA2-128s`) Instead of Stateful WOTS+/XMSS?
 
-Early bridge designs considered stateful one-time hash trees (WOTS+/XMSS), which carry two major risks:
-1. **Key-state reuse footgun:** If a signer VM crashes or restores a snapshot and signs two different digests with the same WOTS+ leaf index, security collapses.
-2. **Non-native key type:** Stateful XMSS sits outside QMC's 7 native PQC signature suites.
+Stateful one-time hash trees (WOTS+/XMSS) carry operational key-reuse risk (a VM crash/snapshot rollback reusing one leaf breaks security) and sit outside QMC's 7 native suites.
 
-Instead, [`contracts/evm/SlhDsaSha2_128sVerifier.sol`](../contracts/evm/SlhDsaSha2_128sVerifier.sol) implements **100% stateless NIST FIPS 205 `SLH-DSA-SHA2-128s` (QMC Suite #4)** directly in Solidity/Yul:
-- **Zero statefulness:** Unlimited signatures per key, completely safe across crashes/restarts/snapshots.
-- **Pure native EVM `SHA-256 (0x02)` only:** Per FIPS 205 §11.2.1 (`n=16, h=63, d=7, h'=9, a=12, k=14, lg_w=4, len=35, m=30`), `SLH-DSA-SHA2-128s` uses **exclusively `SHA-256`** (no SHA-512, no SHAKE, no elliptic curves, no lattices, no trusted setup). Identical bytecode deploys unmodified on every EVM chain.
-- **Native QMC key reuse:** Verifies the exact same 32-byte `slh-dsa-128s` public keys (`7,856`-byte signatures) used natively by QMC wallets and validators (`quantum_chain/pqc.py`, `run_qchain_voter.py`). Supports both **FIPS 205 Final Pure mode** (`verifyPure`: `0x00 || 0x00 || digest`) and **Algorithm 20 internal/bare mode** (`verifyBare`).
+[`contracts/evm/SlhDsaSha2_128sVerifier.sol`](../contracts/evm/SlhDsaSha2_128sVerifier.sol) implements **100% stateless NIST FIPS 205 `SLH-DSA-SHA2-128s` (QMC Suite #4)** directly in Solidity/Yul:
+- **Zero statefulness:** Unlimited signatures per key; immune to VM snapshot or crash-recovery reuse.
+- **Pure native EVM `SHA-256 (0x02)` only:** Per FIPS 205 §11.2.1 (`n=16, h=63, d=7, h'=9, a=12, k=14, lg_w=4, len=35, m=30`), `SLH-DSA-SHA2-128s` uses **exclusively `SHA-256`** (zero SHA-512, zero SHAKE, zero elliptic curves, zero trusted setup). Cross-checked against independent NIST `usnistgov/ACVP-Server` `SLH-DSA-sigVer-FIPS205` vectors.
+- **Native QMC key reuse:** Verifies the exact same 32-byte `slh-dsa-128s` public keys (`7,856`-byte signatures) used natively by QMC wallets and validators (`quantum_chain/pqc.py`, `run_qchain_voter.py`). `QMCQuantumVault` uses **FIPS 205 Final Pure mode** (`verifyPure`: `0x00 || 0x00 || digest`) exclusively (`verifyBare` is Algorithm 20 without domain prefix).
+- **Quorum root commitment (`pqcRoot`):** `pqcRoot = keccak256(abi.encode(uint256 threshold, bytes32[] sortedSigners))` (`MAX_SIGNERS = 20`, matching realistic 30M-gas block ceilings). Cross-chain and cross-vault replay are prevented by binding `block.chainid` and `address(this)` into every signed action digest (`QMC_VAULT_RELEASE_V2`, `QMC_VAULT_EPOCH_V2`, `QMC_VAULT_ROTATE_ROOT_V2`, `QMC_VAULT_SET_CAP_V3`, `QMC_VAULT_UNPAUSE_V3`). Note: malformed ABI encodings passed to `verifyPQCProof` revert fail-closed during `abi.decode`; well-formed invalid proofs return `false`.
 
 ---
 
-## 2. Exact Measured Cancun EVM Benchmarks (`solc 0.8.28 --optimize --via-ir`, Rust `revm`)
+## 2. Measured Cancun EVM Gas (`solc 0.8.28 --optimize --optimize-runs 200 --via-ir`)
 
-All measurements below were executed inside Rust `revm` (Cancun EVM) against real signatures generated by Python `slhdsa 0.2.5` (`sha2_128s`):
+Because SLH-DSA WOTS+ chain lengths depend on the message digest, verification gas varies by **~±5%** across signatures (and `claimFromEpoch` adds `+25,000` gas when crediting a fresh empty recipient address).
 
-| Operation | Measured Cancun Gas | Notes |
+| Operation | Measured Gas (Cancun EVM) | Notes |
 |---|---:|---|
-| Deploy `SlhDsaSha2_128sVerifier.sol` | `1,022,166` | Runtime bytecode `4,483 B` (<19% of EIP-170 24 KB limit) |
-| Deploy `QMCQuantumVault.sol` | `1,926,705` | Runtime bytecode `8,439 B` |
-| `verifyPure` (1× FIPS 205 Pure `SLH-DSA-128s`) | `1,105,159` | Full 7,856 B sig, ~2,100 native `SHA-256 (0x02)` calls |
-| `verifyBare` (1× FIPS 205 Algorithm 20 bare) | `1,129,872` | Matches `quantum_chain/pqc.py` bare mode |
-| `lockNative` (Spoke → QMC) | `65,106` | Strict 40-hex QMC PQC address check + monotonic `lockNonce` |
-| `releaseDirect` (3-of-4 `SLH-DSA-128s` quorum) | `3,378,431` | Permissionless relay (zero ECDSA custody) |
-| `commitEpochRoot` (3-of-4 `SLH-DSA-128s` batch) | `3,531,597` | ~11.8% of one 30M Ethereum block; amortizes to ~35k gas/user at 100 claims |
-| `claimFromEpoch` (per-user Merkle claim) | `97,794` | Sorted-pair Keccak256 proof + single-use nullifier + daily cap check |
-| `executePqcRootUpdate` (after 48h timelock) | `32,416` | Scheduled only by PQC quorum (`schedulePqcRoot`); ECDSA guardian can only cancel/pause |
-
-On L2s (**Soneium, Base, Arbitrum, Optimism, BNB, Polygon**), `1.1M–3.5M` gas costs pennies; on **Ethereum L1**, `commitEpochRoot` + `claimFromEpoch` amortizes the quorum verification across an entire batch of withdrawals.
-
----
-
-## 3. Hardening in `QMCQuantumVault.sol` & Two-Way `MultiChainRelayer`
-
-1. **PQC-Gated Root Rotation (Closes the Classical Guardian Backdoor):** `schedulePqcRoot()` requires a valid M-of-N PQC quorum proof from the **current** `pqcRoot` plus a 48-hour timelock. The classical `guardian` EOA can **only** `pause()` or `cancelPendingPqcRoot()`—it can never move user funds and never install a new `pqcRoot`. Unpausing (`unpauseWithPQC`) also requires a PQC quorum proof.
-2. **Multi-Asset Spoke Vaults:** `address(0)` locks/releases native gas tokens (`ETH`, `BNB`, `POL`); non-zero addresses support any ERC-20 (measuring post-transfer balance delta for fee-on-transfer safety and handling non-bool return values like USDT).
-3. **Collision-Free Replay Protection (Fixes `QWDBridge.sol:31`):**
-   - On-chain `lockId` uses monotonic `lockNonce` + `block.chainid` + `address(this)` (no `block.timestamp` collision).
-   - Off-chain two-way return relayer (`quantum_blockchain/multichain_relayer.py`) keys replay protection on canonical `SHA-256("qmc-spoke-lock-v2:" || chain_id || tx_hash || log_index)`.
-4. **Finality, Solvency & Circuit Breakers:**
-   - Enforces `min_confirmations >= 32` on L2s (`>= 64` on Ethereum/Polygon, replacing legacy `HEAD_LAG = 3`) and verifies `receipt.status == 1`.
-   - Enforces per-chain escrow solvency (`released <= escrowed`) and per-tx + rolling 24-hour outflow caps both on-chain (`dailyCap`) and in the relayer (`ChainEscrowLedger`).
-   - Fixes the `soneium_relayer.py:159` variable-shadow bug (`processed` bool shadowing `processed` counter).
+| Deploy `SlhDsaSha2_128sVerifier.sol` | `1,022,358` | Runtime `4,484 B` (`MAX_SIGNERS = 20`) |
+| Deploy `QMCQuantumVault.sol` | `2,055,541` | Runtime `8,904 B` (with initial native cap set in constructor; `2,031,608` if `0`) |
+| `verifyPure` (1× FIPS 205 Pure `SLH-DSA-128s`) | `~1.10M` (`±5%`) | 7,856 B sig, ~2,100 native `SHA-256 (0x02)` calls |
+| `verifyBare` (1× FIPS 205 Algorithm 20) | `~1.13M` (`±5%`) | Matches `quantum_chain/pqc.py` bare mode |
+| `lockNative` / `lockERC20` | `~65.4k` / `~100.7k` | 40-hex QMC address check + monotonic `lockNonce` |
+| `releaseDirect` (2-of-3 `SLH-DSA-128s`) | `~2.24M–2.42M` | Verified live on Testnet `7772`: `2,415,695` gas |
+| `releaseDirect` (3-of-4 `SLH-DSA-128s`) | `~3.37M–3.38M` | Permissionless relay (zero ECDSA custody) |
+| `commitEpochRoot` (3-of-4 `SLH-DSA-128s`) | `~3.36M–3.53M` | ~11.5% of a 30M Ethereum block; amortizes across N user claims |
+| `claimFromEpoch` (per-user Merkle claim) | `~97.8k–123.6k` | `+25k` for fresh recipient account |
+| `executePqcRootUpdate` (after 48h timelock) | `32,416` | Scheduled only by PQC quorum (`schedulePqcRoot`) |
 
 ---
 
-## 4. Live QMC Testnet (`7772`) Deployment & Independent Verification
+## 3. Hardening in `QMCQuantumVault.sol` & `multichain_relayer.py`
 
-Both contracts are deployed and verified end-to-end on live **QMC Testnet (`7772`)** (`https://wead.live/rpc-testnet`, leaving Mainnet `7771` and Soneium `1868` untouched pending external review):
-
-- **`SlhDsaSha2_128sVerifier`:** `0x62a7abe7fb8d7a0efd5923cc14637770cc8f507c` (Block `#346,327`, deploy gas `1,022,166`, tx `0xae083514f2123109aad52ebb881c7da463abd286b55901517f88ad5acb451d88`)
-- **`QMCQuantumVault` (2-of-3 `SLH-DSA-128s`):** `0xff8261603b108b9efc74f4143cec506144cffcd4` (Block `#346,328`, deploy gas `1,926,693`, tx `0x1b5da87d0353fc2df5bd798d763fc68884695a55aa34a5de634926722d50850f`)
-- **Live `lockNative(2 QWD)`:** Block `#346,329`, gas `65,106`, tx `0xfeae5f1762c3c01cae90b37471a641550c9988f563e2b567f2dc886130347aef`
-- **Live `releaseDirect(1 QWD, 2-of-3 stateless FIPS 205 SLH-DSA-128s)`:** Block `#346,330`, gas `2,327,700`, tx `0xc096ac78359a9b4c71a6904b8873ba563ebbf75a9d5de0459ab670150f1924f7` → recipient `0xe6171c6d77b192145e9c00ca8a4ee6c1708a51f2` credited `1.0 QWD`.
-
-Anyone can independently verify `SlhDsaSha2_128sVerifier.verifyPure(digest, pubKey, sig)` via read-only `eth_call` against `0x62a7abe7fb8d7a0efd5923cc14637770cc8f507c` on `https://wead.live/rpc-testnet`.
+1. **Fail-Closed `dailyCap` (M1):** `dailyCap == 0` means **CLOSED** (outflows revert until a positive cap is configured in the constructor or via PQC-signed `setDailyCapWithPQC`). Fixed 24h windows allow up to 2× `dailyCap` across a window boundary (L2)—configure caps conservatively.
+2. **Monotonic `capNonce[token]` (L3):** `setDailyCapWithPQC` requires `nonce == capNonce[token] + 1`, preventing out-of-order replay of stale signed cap updates.
+3. **`pauseEpoch`-Bound Unpausing (M5):** `pause()` increments `pauseEpoch`, and `unpauseWithPQC` binds `expectedPauseEpoch == pauseEpoch` into both digest and nullifier so unused unpause proofs cannot be replayed on future pauses.
+4. **Codeless ERC-20 Protection (L1):** `lockERC20`, `releaseDirect`, `commitEpochRoot`, `setDailyCapWithPQC`, and all ERC-20 helpers enforce `token.code.length > 0` so mis-signed payouts to codeless addresses revert instead of burning nullifiers.
+5. **Relayer Policy & SQLite Persistence Library (`quantum_blockchain/multichain_relayer.py`):**
+   - **H1:** Strict per-chain `TokenRoute` allowlist with exact token `decimals`, per-`(chain, token)` escrow isolation, `log_emitter == vault_contract`, and `LockedToQMC` event topic validation.
+   - **H2:** Durable SQLite WAL persistence (`SqliteEscrowLedger`) across restarts.
+   - **M3:** Credits escrow only on confirmed spoke receipts (`confirmed=True, receipt_status==1`), and uses atomic reserve/finalize/rollback so a failed QMC release submission never permanently locks escrow or blocks retry.
+   - **M4:** Enforces `finalized_block` bounds (`require_finalized_tag=True`), `min_confirmations`, and canonical `block_hash` re-verification against RPC (note: L2 block counts alone do not equal L1 Ethereum finality—wait for L1-finalized tag on L2 rollups).
 
 ---
 
-## 5. Files Added
+## 4. Live QMC Testnet (`7772`) Verification (`https://wead.live/rpc-testnet`)
+
+Hardened contracts deployed and verified end-to-end on **QMC Testnet (`7772`)** (also exercised live in GitHub Actions CI via `test_live_testnet_7772_solidity_fips205_verifier_and_vault`):
+
+- **`SlhDsaSha2_128sVerifier` (`MAX_SIGNERS = 20`):** `0x549969bf03a1f0e309de2760bb6b3b00f794e839` (Block `#346,410`, gas `1,022,358`, tx `0x8df2e9c2db5300d4a1274db3beaf17b2c441f52270163bd00d5f975e796d8749`)
+- **`QMCQuantumVault` (2-of-3 `SLH-DSA-128s`, `initialNativeDailyCap = 100 QWD`):** `0x6a1869c50afb13b416c4f29ddb1979dc7d1f7173` (Block `#346,411`, gas `2,055,541`, tx `0x77164c643f38a1b679a8b86e12ac648285fedd6e202d4f856769ada2d2852a7a`, `pqcRoot = 0x3bb681c1c35cc5e6a6b48bcf329fa74cc83f9108aefc3efb5c8a62766d247459`)
+- **Live `lockNative(2 QWD)`:** Block `#346,412`, gas `65,367`, tx `0x1bf7f24189fac9a462dd7cfe1c622d467d6c22030148b5f75980b2ab2ad6a17c`
+- **Live `releaseDirect(1 QWD, 2-of-3 stateless FIPS 205)`:** Block `#346,413`, gas `2,415,695`, tx `0xa8228a789ffb42ff1bffcca82a7915b221dcfb7e13c018729d8afc4e7fb7a0f9` → recipient `0x063faaded032c85fb2847ba6557db06188aa5bde` credited `1.0 QWD`.
+
+---
+
+## 5. Files
 
 - [`contracts/evm/SlhDsaSha2_128sVerifier.sol`](../contracts/evm/SlhDsaSha2_128sVerifier.sol) — Stateless NIST FIPS 205 `SLH-DSA-SHA2-128s` `IPQCVerifier`
-- [`contracts/evm/QMCQuantumVault.sol`](../contracts/evm/QMCQuantumVault.sol) — Multi-chain, multi-asset Quantum Shield Vault
-- [`sdk/qmc_bridge_prover.py`](../sdk/qmc_bridge_prover.py) — Python FIPS 205 quorum prover, digest builders & sorted Merkle tree builder
-- [`quantum_blockchain/multichain_relayer.py`](../quantum_blockchain/multichain_relayer.py) — Two-way multi-chain hub-and-spoke relayer & escrow/circuit-breaker ledger
+- [`contracts/evm/QMCQuantumVault.sol`](../contracts/evm/QMCQuantumVault.sol) — Hardened multi-chain, multi-asset Quantum Shield Vault
+- [`sdk/qmc_bridge_prover.py`](../sdk/qmc_bridge_prover.py) — Python FIPS 205 quorum prover (redacted `secret_key` repr), digest builders & sorted Merkle tree builder
+- [`quantum_blockchain/multichain_relayer.py`](../quantum_blockchain/multichain_relayer.py) — Staged two-way multi-chain relayer policy & SQLite WAL persistence library (not yet wired to a live mainnet daemon)

@@ -10,7 +10,7 @@ across any EVM spoke chain (Soneium, Base, Arbitrum, Optimism, BNB, Polygon, Eth
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Sequence, Tuple
 
 import slhdsa
@@ -180,7 +180,7 @@ class BridgeSignerKey:
     """Stateless NIST FIPS 205 SLH-DSA-SHA2-128s keypair (QMC Suite #4)."""
 
     public_key: bytes  # 32 bytes: PK.seed (16B) || PK.root (16B)
-    secret_key: bytes  # 64 bytes
+    secret_key: bytes = field(repr=False)  # 64 bytes (redacted from repr/logs)
 
     @classmethod
     def generate(cls) -> "BridgeSignerKey":
@@ -220,9 +220,57 @@ def sort_signers(pubkeys: Sequence[bytes]) -> List[bytes]:
 def compute_pqc_root(threshold: int, sorted_pubkeys: Sequence[bytes]) -> bytes:
     """Match SlhDsaSha2_128sVerifier.computePqcRoot(threshold, sortedSigners)."""
     ordered = sort_signers(sorted_pubkeys)
-    if threshold <= 0 or threshold > len(ordered) or len(ordered) > 32:
-        raise ValueError(f"Invalid threshold {threshold} for {len(ordered)} signers")
+    if threshold <= 0 or threshold > len(ordered) or len(ordered) > 20:
+        raise ValueError(f"Invalid threshold {threshold} for {len(ordered)} signers (max 20)")
     return _keccak256(_abi_encode(["uint256", "bytes32[]"], [int(threshold), ordered]))
+
+
+def set_cap_digest(
+    *,
+    chain_id: int,
+    vault_address: str,
+    token: str,
+    daily_cap_wei: int,
+    nonce: int,
+    deadline: int,
+) -> bytes:
+    """Match QMCQuantumVault.setDailyCapWithPQC() domain-separated digest (monotonic nonce)."""
+    return _keccak256(
+        _abi_encode(
+            ["string", "uint256", "address", "address", "uint256", "uint256", "uint256"],
+            [
+                "QMC_VAULT_SET_CAP_V3",
+                int(chain_id),
+                _norm_addr(vault_address),
+                _norm_addr(token),
+                int(daily_cap_wei),
+                int(nonce),
+                int(deadline),
+            ],
+        )
+    )
+
+
+def unpause_digest(
+    *,
+    chain_id: int,
+    vault_address: str,
+    pause_epoch: int,
+    deadline: int,
+) -> bytes:
+    """Match QMCQuantumVault.unpauseWithPQC() domain-separated digest bound to pauseEpoch."""
+    return _keccak256(
+        _abi_encode(
+            ["string", "uint256", "address", "uint256", "uint256"],
+            [
+                "QMC_VAULT_UNPAUSE_V3",
+                int(chain_id),
+                _norm_addr(vault_address),
+                int(pause_epoch),
+                int(deadline),
+            ],
+        )
+    )
 
 
 def release_direct_digest(
