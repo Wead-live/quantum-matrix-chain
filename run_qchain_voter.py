@@ -70,14 +70,17 @@ def _cli_init_key() -> bool:
 if __name__ == "__main__" and _cli_init_key():
     sys.exit(0)
 
-os.environ.setdefault("QCHAIN_ID", "7771")
+os.environ.setdefault("QCHAIN_ID", "7773")
 os.environ.setdefault("QCHAIN_NETWORK_NAME", "mainnet")
 os.environ.setdefault("QCHAIN_PRODUCER_ENABLED", "0")
 os.environ.setdefault("QCHAIN_ENABLE_P2P", "0")
+# One check is a tiny calculation. With a thread per core, voters checking at the same moment slow each other from 0.04 s to over 2 s.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 P2P_BOOTSTRAP = os.environ.get("QCHAIN_P2P_BOOTSTRAP", "").strip()
 VERIFY_HEAD_URL = os.environ.get("QCHAIN_VERIFY_HEAD_URL", "").strip()
 REQUIRE_PROPOSAL_SEALS = os.environ.get("QCHAIN_VOTER_REQUIRE_SEALS", "1") != "0"
+REQUIRE_PROPOSAL_TXS = os.environ.get("QCHAIN_VOTER_REQUIRE_TXS", "1") != "0"
 PINNED_VALIDATORS = sorted({
     a.strip().lower().removeprefix("0x")
     for a in os.environ.get("QCHAIN_VALIDATOR_SET", "").split(",")
@@ -105,16 +108,27 @@ _VAL_CACHE = {"addrs": [], "pks": {}, "ts": 0.0}
 _VAL_CACHE_TTL = 15.0
 _VAL_CACHE_MAX_STALE = 120.0
 if not VERIFY_HEAD_URL:
-    os.environ.setdefault("QCHAIN_DB", str(ROOT / "quantum_chain_mainnet.db"))
+    os.environ.setdefault("QCHAIN_DB", str(ROOT / "quantum_chain_mainnet_7773.db"))
 
 from flask import Flask, jsonify, request  # noqa: E402
 
 from quantum_blockchain.config import load_chain_config  # noqa: E402
 from quantum_blockchain.consensus import verify_quantum_proof  # noqa: E402
-from quantum_blockchain.models import compute_block_hash  # noqa: E402
+from quantum_blockchain.models import Transaction, compute_block_hash, compute_merkle_root, compute_tx_id  # noqa: E402
 from quantum_blockchain.p2p.auth import HS_VERSION, build_handshake_payload  # noqa: E402
 from quantum_blockchain.p2p.protocol import Message, MessageType  # noqa: E402
-from quantum_blockchain.wallet import address_from_public_key, sign_transaction  # noqa: E402
+from quantum_blockchain.wallet import (  # noqa: E402
+    address_from_public_key,
+    sign_transaction,
+    verify_transaction_signature,
+)
+
+try:
+    from quantum_blockchain.evm.envelope import decode_pqc_evm_tx, verify_pqc_evm_tx  # noqa: E402
+except ImportError:
+    # This voter's install has no EVM package. It still checks that EVM transactions
+    # match the block's merkle root, and /health reports verifies_evm_signatures=false.
+    decode_pqc_evm_tx = verify_pqc_evm_tx = None
 
 db = None
 if not VERIFY_HEAD_URL:
@@ -160,7 +174,8 @@ def _chain_head_info():
     if db is not None:
         latest = db.get_latest_block()
         if latest is not None:
-            return int(latest.height), str(latest.hash).lower(), _extract_qsm_digest(latest)
+            # Genesis has no QSM header; its successor points at the genesis hash instead.
+            return int(latest.height), str(latest.hash).lower(), _extract_qsm_digest(latest) or str(latest.hash).lower()
     if not VERIFY_HEAD_URL:
         return -1, "", ""
     try:
@@ -170,9 +185,9 @@ def _chain_head_info():
         if not isinstance(block, dict):
             block = data if isinstance(data, dict) else {}
         return (
-            int(block.get("height", -1) or -1),
+            -1 if block.get("height") is None else int(block["height"]),  # genesis is height 0, not a missing block
             str(block.get("hash", "")).strip().lower(),
-            _extract_qsm_digest(block),
+            _extract_qsm_digest(block) or str(block.get("hash", "")).strip().lower(),
         )
     except Exception:
         return -1, "", ""
@@ -357,6 +372,62 @@ def _verify_proposal_integrity(payload: dict, height: int, block_hash: str, prev
     return True, "ok"
 
 
+def _transaction_error(tx) -> str:
+    if int(tx.chain_id) != int(CFG.chain_id):
+        return "wrong chain id"
+    if tx.tx_type == "evm_tx":
+        if decode_pqc_evm_tx is None:
+            return ""
+        decoded = decode_pqc_evm_tx(bytes.fromhex(tx.raw_envelope))
+        if decoded.tx_id != tx.tx_id or decoded.sender != tx.sender:
+            return "envelope does not match the transaction"
+        ok, msg = verify_pqc_evm_tx(decoded)
+        return "" if ok else msg
+    expected_id = compute_tx_id(
+        tx.sender, tx.recipient, tx.value, tx.data, tx.timestamp, tx.nonce,
+        gas_limit=tx.gas_limit, gas_price=tx.gas_price, chain_id=tx.chain_id, tx_type=tx.tx_type,
+    )
+    if tx.tx_id != expected_id:
+        return "hash mismatch"
+    if address_from_public_key(tx.public_key) != tx.sender:
+        return "sender does not match public key"
+    if not verify_transaction_signature(tx.tx_id, tx.signature, tx.public_key):
+        return "invalid signature"
+    minters = getattr(CFG, "approved_minters", None)
+    if tx.tx_type == "mint" and minters is not None and tx.sender not in minters:
+        return "mint is not from an approved account"
+    if tx.tx_type in ("stake", "register_validator") and not getattr(CFG, "is_approved_validator", lambda _a: True)(tx.sender):
+        return "validator is not approved"
+    return ""
+
+
+def _verify_transactions(payload: dict):
+    """Check the block's transactions ourselves instead of trusting the proposer."""
+    raw = payload.get("transactions")
+    count = int(payload.get("tx_count", 0) or 0)
+    if raw is None:
+        if REQUIRE_PROPOSAL_TXS and count:
+            return False, "proposal does not include its transactions"
+        return True, "no transactions listed"
+    if not isinstance(raw, list) or len(raw) != count:
+        return False, "transaction list does not match tx_count"
+    seen = set()
+    for item in raw:
+        try:
+            tx = Transaction.from_dict(item)
+            error = _transaction_error(tx)
+        except Exception as exc:
+            return False, f"unreadable transaction: {exc}"
+        if tx.tx_id in seen:
+            error = "duplicate transaction"
+        if error:
+            return False, f"transaction {tx.tx_id[:16]}: {error}"
+        seen.add(tx.tx_id)
+    if compute_merkle_root([str(item.get("tx_id", "")) for item in raw]) != str(payload.get("merkle_root") or ""):
+        return False, "transactions do not match merkle_root"
+    return True, "ok"
+
+
 def _build_vote(payload: dict):
     block_hash = str(payload.get("hash", "")).strip().lower()
     height = int(payload.get("height", -1) or -1)
@@ -380,6 +451,8 @@ def _build_vote(payload: dict):
         previous_hash=previous_hash,
         prev_qsm_digest=prev_qsm_digest,
     )
+    if ok_prop:
+        ok_prop, prop_err = _verify_transactions(payload)
     if not ok_prop:
         return None, prop_err
     signature = sign_transaction(block_hash, SECRET_KEY, algorithm=WALLET_ALGO or None)
@@ -405,6 +478,8 @@ def health():
             "handshake": WALLET_ALGO or "dilithium",
             "handshake_version": HS_VERSION,
             "verifies_proposal_seals": REQUIRE_PROPOSAL_SEALS,
+            "verifies_transactions": REQUIRE_PROPOSAL_TXS,
+            "verifies_evm_signatures": decode_pqc_evm_tx is not None,
             "validator_set_source": _validator_set_source(),
             "pinned_validator_count": len(PINNED_VALIDATORS),
             "validators_url": VALIDATORS_URL or None,
@@ -428,7 +503,7 @@ async def _p2p_forever(url: str) -> None:
 
     while True:
         try:
-            async with websockets.connect(url, open_timeout=8) as ws:
+            async with websockets.connect(url, open_timeout=8, max_size=16 * 1024 * 1024) as ws:
                 await ws.send(
                     Message(
                         type=MessageType.HANDSHAKE,

@@ -138,7 +138,7 @@ def _apply_network(network_name: str | None) -> None:
     if not network_name:
         return
     profile = NETWORKS.get(network_name, {})
-    chain_id = int(profile.get("chain_id", 7771))
+    chain_id = int(profile.get("chain_id", 7773))
     p2p_port = int(profile.get("p2p_port", 9900))
     os.environ["QCHAIN_NETWORK_NAME"] = network_name
     os.environ["QCHAIN_ID"] = str(chain_id)

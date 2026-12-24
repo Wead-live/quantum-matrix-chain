@@ -15,7 +15,7 @@ COPY quantum_blockchain ./quantum_blockchain
 COPY quantum_chain ./quantum_chain
 COPY docs ./docs
 
-ENV QCHAIN_ID=7771
+ENV QCHAIN_ID=7773
 ENV QCHAIN_NETWORK_NAME=mainnet
 ENV QCHAIN_PRODUCER_ENABLED=0
 ENV QCHAIN_ENABLE_P2P=0

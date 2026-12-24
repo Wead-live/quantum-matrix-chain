@@ -13,9 +13,11 @@
 
 ---
 
+> **Network change, 23 December 2026:** QMC Mainnet moved from chain id `7771` to **`7773`** with a new genesis. `7771` is closed at block 627,002. A voter set to `7771` can no longer join; use this version.
+
 ## Why QMC Exists
 
-1. **Zero Elliptic-Curve Cryptography on Layer 1:** Bitcoin, Ethereum, and Solana depend on `secp256k1` / `ed25519`, which Shor's algorithm targets. QMC Mainnet (`7771`) and Testnet (`7772`) contain zero elliptic-curve keys on L1.
+1. **Zero Elliptic-Curve Cryptography on Layer 1:** Bitcoin, Ethereum, and Solana depend on `secp256k1` / `ed25519`, which Shor's algorithm targets. QMC Mainnet (`7773`) and Testnet (`7772`) contain zero elliptic-curve keys on L1.
 2. **No Single-Algorithm Gambling (Dual-Family Crypto-Agility):** Rather than betting solely on lattice assumptions, QMC supports **7 selectable signature suites — 5 NIST FIPS 204/205 standards (`ML-DSA-44/65/87`, zero-lattice `SLH-DSA-128s/128f`) + 2 fail-closed `DUAL-PQC` hybrids (`dual-s`, `dual`)** requiring *both* families to pass simultaneously.
 3. **Browser-Only Key Custody:** Keys are generated and signed in the browser (`client/qmc-crypto.js`) and never sent to any server (`secret_left_device: false`). Addresses keep a unified format across all suites: `SHA-256(public_key)[:40]`.
 4. **Explicit Separation of Cryptography vs. Spectral Fingerprints:** 100% of spend security comes from NIST FIPS 204/205 signatures. Riemann GUE spectral commitments (`riemann_spectral.py`) are strictly a secondary, deterministic block/receipt integrity fingerprint — never a substitute for signatures.
@@ -44,17 +46,19 @@ We track protocol maturity publicly in code and on the Explorer Scorecard:
 
 | Dimension | Current State | Link / Verification |
 | --- | --- | --- |
-| **L1 Spend Signatures** | All 7 FIPS 204/205 + `DUAL-PQC` suites live on Mainnet (`7771`) & Testnet (`7772`) | `quantum_chain/pqc.py`, `client/qmc-crypto.js`, `quantum_blockchain/fees.py` |
+| **L1 Spend Signatures** | All 7 FIPS 204/205 + `DUAL-PQC` suites live on Mainnet (`7773`) & Testnet (`7772`) | `quantum_chain/pqc.py`, `client/qmc-crypto.js`, `quantum_blockchain/fees.py` |
 | **Zero-ECC EVM & Solidity** | Live Cancun EVM with `eth_*` JSON-RPC (`15M` gas limit, `eth_getBlockReceipts`, Blockscout at [scan.wead.live](https://scan.wead.live)); classical `secp256k1` raw TXs rejected (`-32003`); `0x01 ecrecover` + ECC precompiles revert fail-closed (internal `QMC_ZERO_ECC_DISABLED` -> `PrecompileError`); PQC precompiles `0x0771–0x0773` | [docs/evm-quickstart.md](docs/evm-quickstart.md), `sdk/qmc_evm_envelope.py`, `contracts/evm/` |
 | **Code Audit** | Internal review only (open-core); no third-party external audit yet — staged for independent review prior to building a concrete `IPQCVerifier` and deploying `QWDQuantumVault.sol` | See `SECURITY.md` |
-| **Genesis / Treasury Reserve** | ~99.98% (~8.099B) of the fixed 8.1B QWD supply is currently held on primary WeAD genesis validator `57bdc478…e089` as unallocated genesis/treasury reserve pending public distribution | `https://wead.live/quantum-blockchain` |
+| **Genesis / Treasury Reserve** | ~99.99% (~8.099B) of the fixed 8.1B QWD supply is currently held in the WeAD treasury wallet `6b9d825b…22e8` as unallocated genesis/treasury reserve pending public distribution | `https://wead.live/quantum-blockchain` |
 | **Validators & Consensus** | 4 WeAD validator processes currently running on one AWS host (3-of-4 multi-PQC quorum, P2P v2 anti-replay handshake, voter proposal seal + authoritative/pinned validator-set verification; no leader rotation or fork choice yet; `non_wead_operators: 0`, 1 external seat reserved) | `Dockerfile.voter`, `run_qchain_voter.py`, `quantum_blockchain/p2p/auth.py` |
 | **Spectral Engine** | Deterministic CPU spectral checks (`spectral-cpu`, active simulator block label `quantum-sim`, KS verdict informational); **`hardware_poq: false`** | `riemann_spectral.py`, `https://wead.live/api/quantum/spectral/hardware-epoch` |
-| **Soneium Bridge & Testnet Quantum Vault** | Wrapped `QWD` on Soneium (`1868`) is classical EVM `secp256k1` liquidity controlled by a single classical ECDSA owner key (relayer currently paused; 2 QWD wrapped). A stateless NIST FIPS 205 `SLH-DSA-SHA2-128s` on-chain EVM verifier (`SlhDsaSha2_128sVerifier.sol`, `~1.1M` gas/sig, cross-checked against NIST ACVP-validated implementations) + hardened multi-asset `QMCQuantumVault.sol` (no ECDSA withdrawal path, fail-closed `dailyCap`) are deployed and verified on **QMC Testnet (`7772`)** (`0x5499…e839` / `0x6a18…7173`), alongside a staged SQLite-persisted relayer policy library (`multichain_relayer.py`, not yet wired to a live daemon). Mainnet & Soneium remain untouched pending external audit | [docs/quantum-vault-multichain.md](docs/quantum-vault-multichain.md), `contracts/evm/SlhDsaSha2_128sVerifier.sol`, `contracts/evm/QMCQuantumVault.sol`, `quantum_blockchain/multichain_relayer.py` |
+| **Soneium Bridge & Testnet Quantum Vault** | Wrapped `QWD` on Soneium (`1868`) is classical EVM `secp256k1` liquidity controlled by a single classical ECDSA owner key (relayer currently paused; 2 QWD wrapped). The Soneium bridge is closed on the current network. No date is set for reopening. A stateless NIST FIPS 205 `SLH-DSA-SHA2-128s` on-chain EVM verifier (`SlhDsaSha2_128sVerifier.sol`, `~1.1M` gas/sig, cross-checked against NIST ACVP-validated implementations) + hardened multi-asset `QMCQuantumVault.sol` (no ECDSA withdrawal path, fail-closed `dailyCap`) are deployed and verified on **QMC Testnet (`7772`)** (`0x5499…e839` / `0x6a18…7173`), alongside a staged SQLite-persisted relayer policy library (`multichain_relayer.py`, not yet wired to a live daemon). Mainnet & Soneium remain untouched pending external audit | [docs/quantum-vault-multichain.md](docs/quantum-vault-multichain.md), `contracts/evm/SlhDsaSha2_128sVerifier.sol`, `contracts/evm/QMCQuantumVault.sol`, `quantum_blockchain/multichain_relayer.py` |
 
 ---
 
 ## Repository Structure
+
+> The voter kit (`run_qchain_voter.py`, `config.py`, `networks.py`, `consensus.py`, `models.py`) is the version running on Mainnet `7773`. `chain.py`, `db.py`, `producer.py`, `staking.py`, `bridge.py`, `genesis.py` and `p2p/node.py` are the reference from the `7771` network; the current ledger rules are part of the production engine and are not published here.
 
 ```text
 quantum-matrix-chain/
@@ -92,7 +96,9 @@ python3 run_qchain_voter.py --init-key --suite slh-dsa-128s
 docker build -f Dockerfile.voter -t qmc-voter .
 ```
 
-Peer over `wss://wead.live/p2p` (Mainnet `7771`) or test freely first on `wss://wead.live/p2p-testnet` (Testnet `7772`).
+**Processor note:** block seals are floating-point results that must match exactly. Use the pinned `numpy==2.4.2` and a processor with AVX-512 (as the WeAD validators do). On a processor without AVX-512 the last digit can differ, and the voter then refuses about 2 % of valid blocks.
+
+Peer over `wss://wead.live/p2p` (Mainnet `7773`) or test freely first on `wss://wead.live/p2p-testnet` (Testnet `7772`).
 
 ---
 
@@ -102,6 +108,6 @@ Peer over `wss://wead.live/p2p` (Mainnet `7771`) or test freely first on `wss://
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-voter.txt pytest
 
-# Verify all 7 PQC suites locally + verify latest live Mainnet (7771) block seals & QSM header
+# Verify all 7 PQC suites locally + verify latest live Mainnet (7773) block seals & QSM header
 QMC_LIVE_TEST=1 pytest -v
 ```

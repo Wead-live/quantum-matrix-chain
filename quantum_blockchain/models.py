@@ -89,9 +89,11 @@ class Transaction:
     fee: float = 0.0
     contract_address: str = ""
     chain_id: int = 0
+    value_wei: str = ""
+    raw_envelope: str = ""
 
     def to_dict(self) -> Dict[str, object]:
-        return {
+        d: Dict[str, object] = {
             "tx_id": self.tx_id,
             "sender": self.sender,
             "recipient": self.recipient,
@@ -108,6 +110,11 @@ class Transaction:
             "contract_address": self.contract_address,
             "chain_id": int(self.chain_id),
         }
+        if self.value_wei:
+            d["value_wei"] = str(self.value_wei)
+        if self.raw_envelope:
+            d["raw_envelope"] = str(self.raw_envelope)
+        return d
 
     @classmethod
     def from_dict(cls, payload: Dict[str, object]) -> "Transaction":
@@ -127,6 +134,8 @@ class Transaction:
             fee=round(float(payload.get("fee", 0.0)), 6),
             contract_address=str(payload.get("contract_address", "")),
             chain_id=int(payload.get("chain_id", 0)),
+            value_wei=str(payload.get("value_wei", "") or ""),
+            raw_envelope=str(payload.get("raw_envelope", "") or ""),
         )
 
 
@@ -151,11 +160,12 @@ class Block:
     state_root: str = ""
     votes: List[Dict[str, str]] = field(default_factory=list)
 
-    def finalize(self) -> None:
+    def finalize(self, preserve_exec_totals: bool = False) -> None:
         """Compute tx_count, merkle root, and hash from current fields."""
         self.tx_count = len(self.transactions)
-        self.total_fees = round(sum(float(tx.fee) for tx in self.transactions), 6)
-        self.gas_used = int(sum(int(tx.gas_limit or 0) for tx in self.transactions))
+        if not preserve_exec_totals:
+            self.total_fees = round(sum(float(tx.fee) for tx in self.transactions), 6)
+            self.gas_used = int(sum(int(tx.gas_limit or 0) for tx in self.transactions))
         tx_ids = [tx.tx_id for tx in self.transactions]
         self.merkle_root = compute_merkle_root(tx_ids)
         self.hash = compute_block_hash(
@@ -224,6 +234,9 @@ class Block:
         )
 
 
+from typing import Optional as _Opt
+
+
 @dataclass
 class Account:
     """Address state for the quantum blockchain."""
@@ -234,19 +247,32 @@ class Account:
     public_key: str
     is_validator: bool
     created_at: float
+    balance_wei: _Opt[int] = None
+    code_hash: str = ""
+    _loaded_balance: _Opt[float] = field(default=None, repr=False, compare=False)
+    _loaded_wei: _Opt[int] = field(default=None, repr=False, compare=False)
+
+    def resolved_wei(self) -> int:
+        if self.balance_wei is not None:
+            return int(self.balance_wei)
+        return int(round(float(self.balance) * 10**6)) * (10**12)
 
     def to_dict(self) -> Dict[str, object]:
         return {
             "address": self.address,
             "balance": round(float(self.balance), 6),
+            "balance_wei": str(self.resolved_wei()),
             "nonce": int(self.nonce),
             "public_key": self.public_key,
             "is_validator": bool(self.is_validator),
+            "code_hash": self.code_hash,
             "created_at": float(self.created_at),
         }
 
     @classmethod
     def from_dict(cls, payload: Dict[str, object]) -> "Account":
+        raw_wei = payload.get("balance_wei")
+        wei_val = int(raw_wei) if raw_wei not in (None, "") else None
         return cls(
             address=str(payload.get("address", "")),
             balance=round(float(payload.get("balance", 0.0)), 6),
@@ -254,4 +280,6 @@ class Account:
             public_key=str(payload.get("public_key", "")),
             is_validator=bool(payload.get("is_validator", False)),
             created_at=float(payload.get("created_at", time.time())),
+            balance_wei=wei_val,
+            code_hash=str(payload.get("code_hash", "") or ""),
         )

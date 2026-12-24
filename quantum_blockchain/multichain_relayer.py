@@ -3,7 +3,7 @@
 IMPORTANT STATUS NOTE:
   This module is a standalone relayer policy, verification, and SQLite-persisted
   accounting library ready for integration into a future multi-chain daemon. It is
-  NOT yet wired to a running mainnet daemon; mainnet Soneium (1868) and QMC (7771)
+  NOT yet wired to a running mainnet daemon; mainnet Soneium (1868) and QMC (7773)
   remain unchanged pending external audit.
 
 Security hardening (closing H1/H2/M3/M4, N1-N6, and R1-R5):

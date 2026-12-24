@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Tuple
 from quantum_chain.experiments import run_bell_state_experiment
 from quantum_chain.qrng import get_quantum_random
 
+from .config import load_chain_config
 from .models import Account
 
 
@@ -41,6 +42,10 @@ def seal_required(field: str, height: object) -> bool:
         h = int(height)
     except (TypeError, ValueError):
         return True
+    if load_chain_config().fixed_genesis:
+        # The heights above are history of 7771. A new network needs every seal from the start;
+        # genesis alone has no QSM header, because no block comes before it.
+        return h >= (1 if field == "qsm_header" else 0)
     return h >= int(SEAL_FIRST_HEIGHT.get(field, 0))
 
 

@@ -1,13 +1,13 @@
 # QMC Quantum Shield Vault & Multi-Chain Two-Way Relayer Library
 
-This specification covers QMC's **stateless NIST FIPS 205 (`SLH-DSA-SHA2-128s`) on-chain EVM verifier**, **multi-asset `QMCQuantumVault.sol`**, and **staged SQLite-persisted `MultiChainRelayer` policy library**, designed to connect Quantum Matrix Chain (`7771` / Testnet `7772`) with EVM spoke chains (**Soneium, Base, Arbitrum, Optimism, BNB Chain, Polygon, Ethereum**).
+This specification covers QMC's **stateless NIST FIPS 205 (`SLH-DSA-SHA2-128s`) on-chain EVM verifier**, **multi-asset `QMCQuantumVault.sol`**, and **staged SQLite-persisted `MultiChainRelayer` policy library**, designed to connect Quantum Matrix Chain (`7773` / Testnet `7772`) with EVM spoke chains (**Soneium, Base, Arbitrum, Optimism, BNB Chain, Polygon, Ethereum**).
 
 > **Deployment Status & Security Boundaries (Read First):**
 > - **Live today:** `SlhDsaSha2_128sVerifier.sol` and `QMCQuantumVault.sol` are deployed and verified on **QMC Testnet (`7772`)** (`0x5499…e839` / `0x6a18…7173`).
-> - **NOT live on Mainnet:** Mainnet (`7771`) and live Soneium (`1868`) remain **unchanged** pending external security review/audit. `quantum_blockchain/multichain_relayer.py` is a **staged policy & SQLite persistence library** (not yet wired to a live mainnet daemon).
+> - **NOT live on Mainnet:** Mainnet (`7773`) and live Soneium (`1868`) remain **unchanged** pending external security review/audit. `quantum_blockchain/multichain_relayer.py` is a **staged policy & SQLite persistence library** (not yet wired to a live mainnet daemon).
 > - **What `QMCQuantumVault` protects:** Assets locked inside `QMCQuantumVault` on an EVM spoke chain have **no ECDSA withdrawal or root-rotation path**—even if a quantum attacker breaks every ECDSA key on the spoke chain (including the emergency guardian EOA), they cannot withdraw funds or install a new `pqcRoot`.
 > - **Explicit limits & trust assumptions:**
->   - **External chain consensus:** Does not upgrade external L1/L2 consensus (e.g., Ethereum BLS12-381 or L2 sequencers); full Zero-ECC consensus + execution lives natively on QMC L1 (`7771`).
+>   - **External chain consensus:** Does not upgrade external L1/L2 consensus (e.g., Ethereum BLS12-381 or L2 sequencers); full Zero-ECC consensus + execution lives natively on QMC L1 (`7773`).
 >   - **Multi-depositor solvency (M2):** On-chain custody across multiple depositors relies on the M-of-N PQC quorum, bounded per token by fail-closed `dailyCap`.
 >   - **Timelock scope (M6):** The 48-hour timelock protects `pqcRoot` rotation only—it does not delay immediate quorum-signed releases (which are bounded by per-token `dailyCap`).
 >   - **Guardian liveness boundary (M5):** On classical EVM spoke chains, the emergency `guardian` is an ECDSA address that can only `pause()` (incrementing `pauseEpoch`) or `cancelPendingPqcRoot()`. Funds stay safe, though a compromised ECDSA guardian can impact liveness until migrated.
