@@ -82,6 +82,7 @@ quantum-matrix-chain/
 ├── run_qchain_voter.py                       # Multi-PQC external validator CLI
 ├── Dockerfile.voter & docs/running-a-node.md # External validator Docker quickstart
 ├── tests/test_qmc_verifier.py                # Automated pytest suite (all 7 PQC suites + live block checks)
+├── tests/test_reported_issues.py             # Regression tests for reported issues (reference chain + signer proxy)
 └── SECURITY.md                               # Audit status, GUE separation, & disclosure policy
 ```
 
