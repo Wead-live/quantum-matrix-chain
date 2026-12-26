@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from typing import Dict, List, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from .models import Transaction
 
@@ -15,10 +15,18 @@ class Mempool:
         self._lock = threading.Lock()
         self._pool: Dict[str, Transaction] = {}
 
-    def add(self, tx: Transaction) -> Tuple[bool, str]:
+    def add(
+        self,
+        tx: Transaction,
+        refuse: Optional[Callable[[Iterable[Transaction]], str]] = None,
+    ) -> Tuple[bool, str]:
+        """Queue tx. `refuse` sees the waiting transactions under the lock and may return a reason not to."""
         with self._lock:
             if tx.tx_id in self._pool:
                 return False, "Transaction already in mempool"
+            reason = refuse(self._pool.values()) if refuse else ""
+            if reason:
+                return False, reason
             self._pool[tx.tx_id] = tx
             return True, "Transaction added"
 
