@@ -4,19 +4,27 @@
 Runs on 127.0.0.1:<port>, keeps PQC secret keys strictly local, proxies reads to QMC's
 JSON-RPC endpoint, and translates eth_sendTransaction into signed EIP-2718 Type 0x71
 Post-Quantum envelopes before broadcasting via eth_sendRawTransaction.
+
+Whoever can call this proxy can spend from the loaded wallets. So every request needs the
+access token printed at startup, as the URL path (http://127.0.0.1:8545/<token>) or as
+"Authorization: Bearer <token>". Web pages are refused unless --allow-origin names their site.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
+import os
+import re
+import secrets
 import sys
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterable, List, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -199,34 +207,85 @@ class SignerState:
             }
 
 
-def make_handler(state: SignerState):
+TOKEN_ENV = "QMC_SIGNER_TOKEN"
+TOKEN_FORMAT = re.compile(r"[A-Za-z0-9._~-]{16,}")
+MAX_BODY_BYTES = 16 * 1024 * 1024
+
+
+def _normalize_origin(origin: str) -> str:
+    return str(origin or "").strip().rstrip("/").lower()
+
+
+def make_handler(state: SignerState, token: str, allow_origins: Iterable[str] = ()):
+    if not TOKEN_FORMAT.fullmatch(token):
+        raise ValueError("The access token needs at least 16 characters: letters, digits, and . _ ~ -")
+    allowed = {_normalize_origin(origin) for origin in allow_origins}
+    if "*" in allowed or "null" in allowed or "" in allowed:
+        raise ValueError("Name each allowed site, for example https://remix.ethereum.org")
+    expected = token.encode("utf-8")
+
     class ProxyHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
 
+        def _origin_ok(self) -> bool:
+            """Command line tools send no Origin. Browsers always add one to a POST from a page."""
+            origin = self.headers.get("Origin")
+            return origin is None or _normalize_origin(origin) in allowed
+
+        def _token_ok(self) -> bool:
+            scheme, _, value = str(self.headers.get("Authorization") or "").partition(" ")
+            given = [self.path.split("?", 1)[0].strip("/")]
+            if scheme.lower() == "bearer":
+                given.append(value.strip())
+            return any(hmac.compare_digest(item.encode("utf-8", "replace"), expected) for item in given)
+
         def _cors(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-            self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+            origin = self.headers.get("Origin")
+            self.send_header("Vary", "Origin")
+            if origin is not None and _normalize_origin(origin) in allowed:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+                self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+                if self.headers.get("Access-Control-Request-Private-Network"):
+                    self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def _reply(self, status: int, out: Any) -> None:
+            raw = json.dumps(out).encode("utf-8")
+            self.send_response(status)
+            self._cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _refuse(self, status: int, code: int, message: str) -> None:
+            self._reply(status, {"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}})
 
         def do_OPTIONS(self) -> None:
-            self.send_response(204)
+            self.send_response(204 if self._origin_ok() else 403)
             self._cors()
             self.end_headers()
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0") or 0)
+            try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                length = -1
+            if not 0 <= length <= MAX_BODY_BYTES:
+                self._refuse(413, -32600, "Invalid request size")
+                return
             body = self.rfile.read(length)
+            if not self._origin_ok():
+                self._refuse(403, -32001, "This site is not allowed. Restart the proxy with --allow-origin <site> to allow it")
+                return
+            if not self._token_ok():
+                self._refuse(401, -32001, "Access token missing or wrong. Use the full URL that the proxy printed at startup")
+                return
             try:
                 payload = json.loads(body.decode("utf-8"))
             except Exception:
-                resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
-                raw = json.dumps(resp).encode("utf-8")
-                self.send_response(400)
-                self._cors()
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(raw)
+                self._refuse(400, -32700, "Parse error")
                 return
 
             if isinstance(payload, list):
@@ -236,20 +295,25 @@ def make_handler(state: SignerState):
             else:
                 out = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
 
-            raw = json.dumps(out).encode("utf-8")
-            self.send_response(200)
-            self._cors()
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            self._reply(200, out)
 
     return ProxyHandler
 
 
-def start_proxy_server(rpc_url: str, wallets: List[Dict[str, str]], host: str = "127.0.0.1", port: int = 8545) -> ThreadingHTTPServer:
+def start_proxy_server(
+    rpc_url: str,
+    wallets: List[Dict[str, str]],
+    host: str = "127.0.0.1",
+    port: int = 8545,
+    token: Optional[str] = None,
+    allow_origins: Iterable[str] = (),
+) -> ThreadingHTTPServer:
+    """Bind the proxy. Without a token a new random one is made; read it from server.token or server.url."""
+    token = token or secrets.token_urlsafe(24)
     state = SignerState(rpc_url=rpc_url, wallets=wallets)
-    server = ThreadingHTTPServer((host, port), make_handler(state))
+    server = ThreadingHTTPServer((host, port), make_handler(state, token, allow_origins))
+    server.token = token
+    server.url = f"http://{host}:{server.server_address[1]}/{token}"
     return server
 
 
@@ -259,13 +323,27 @@ def main() -> None:
     parser.add_argument("--wallet", action="append", default=[], help="Path to local QMC wallet JSON (repeatable)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8545)
+    parser.add_argument(
+        "--allow-origin", action="append", default=[], metavar="SITE",
+        help="Web page origin that may use the proxy, for example https://remix.ethereum.org (repeatable). Default: none",
+    )
     args = parser.parse_args()
 
     wallets = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.wallet]
     if not wallets:
         raise SystemExit("Pass at least one --wallet <path.json>")
-    srv = start_proxy_server(args.rpc, wallets, host=args.host, port=args.port)
+    try:
+        srv = start_proxy_server(
+            args.rpc, wallets, host=args.host, port=args.port,
+            token=os.environ.get(TOKEN_ENV, "").strip() or None, allow_origins=args.allow_origin,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     print(f"[QMC-SIGNER-PROXY] listening on http://{args.host}:{srv.server_address[1]} -> {args.rpc} ({len(wallets)} PQC account(s))", flush=True)
+    print(f"[QMC-SIGNER-PROXY] RPC URL for your tools: {srv.url}", flush=True)
+    print("[QMC-SIGNER-PROXY] Keep this URL secret: whoever has it can spend from the loaded wallet(s).", flush=True)
+    if args.host not in ("127.0.0.1", "localhost"):
+        print("[QMC-SIGNER-PROXY] WARNING: other machines can reach this address, and the token travels unencrypted.", flush=True)
     srv.serve_forever()
 
 
