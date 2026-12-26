@@ -33,23 +33,31 @@ pip install -r requirements-voter.txt
 # Generate a PQC wallet (or export one from https://wead.live/qmc-wallet?network=testnet)
 python run_qchain_voter.py --init-key --suite slh-dsa-128s --out my-wallet.json
 
-# Start local HTTP JSON-RPC signer proxy on http://127.0.0.1:8545
+# Start the local HTTP JSON-RPC signer proxy on 127.0.0.1:8545
 python tools/qmc_signer_proxy.py \
   --rpc https://wead.live/rpc-testnet \
   --wallet my-wallet.json \
   --port 8545
 ```
 
+The proxy prints an RPC URL that ends in a random access token. Use that full URL in your tools and keep it secret: whoever has it can spend from the loaded wallet. The token changes at every start. To keep one, set `QMC_SIGNER_TOKEN` (at least 16 letters or digits) before you start the proxy.
+
+```bash
+export QMC_SIGNER_URL='http://127.0.0.1:8545/<TOKEN>'   # copy it from the proxy's output
+```
+
 Deploy standard Solidity contracts with **Foundry**:
 ```bash
 forge create contracts/evm/QMC20.sol:QMC20 \
-  --rpc-url http://127.0.0.1:8545 \
+  --rpc-url "$QMC_SIGNER_URL" \
   --from 0x<YOUR_40_HEX_QMC_ADDRESS> \
   --unlocked --broadcast \
   --constructor-args "My PQ Token" "MPQT" 1000000000000000000000000
 ```
 
-Or connect **Remix** (`External HTTP Provider` -> `http://127.0.0.1:8545`), **Hardhat**, **Ethers.js**, **Viem**, or **Web3.py** (`Web3(HTTPProvider("http://127.0.0.1:8545"))`).
+Or connect **Hardhat**, **Ethers.js**, **Viem**, or **Web3.py** (`Web3(HTTPProvider(os.environ["QMC_SIGNER_URL"]))`) with the same URL.
+
+Web pages are refused by default. To use **Remix**, start the proxy with `--allow-origin https://remix.ethereum.org`, then enter the full URL under `External HTTP Provider`. Allow only sites you trust, and stop the proxy when you are done.
 
 ---
 

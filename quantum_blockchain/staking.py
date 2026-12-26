@@ -9,6 +9,9 @@ from . import db
 from .config import load_chain_config
 from .models import Account
 
+# Blocks between an unstake and the moment the principal can be claimed.
+UNSTAKE_COOLDOWN_BLOCKS = 100
+
 
 class StakingManager:
     """Manage validator staking state and account flags."""
@@ -35,7 +38,7 @@ class StakingManager:
         db.upsert_stake(address, amount, status="active", staked_at=time.time())
         return True, "Stake activated"
 
-    def unstake(self, address: str, cooldown_blocks: int = 100) -> Tuple[bool, str]:
+    def unstake(self, address: str, cooldown_blocks: int = UNSTAKE_COOLDOWN_BLOCKS) -> Tuple[bool, str]:
         record = db.get_stake(address)
         if not record:
             return False, "No active stake"

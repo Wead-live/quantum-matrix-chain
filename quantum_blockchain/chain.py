@@ -5,7 +5,8 @@ from __future__ import annotations
 import threading
 import json
 import hashlib
-from typing import Dict, List, Optional, Tuple
+from math import isfinite
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from . import db
 from .config import load_chain_config
@@ -14,7 +15,7 @@ from .mempool import Mempool
 from .models import Account, Block, Transaction, compute_block_hash, compute_merkle_root, compute_tx_id
 from .wallet import address_from_public_key, verify_transaction_signature
 from .consensus import select_validator, verify_quantum_proof, votes_meet_quorum
-from .staking import StakingManager
+from .staking import UNSTAKE_COOLDOWN_BLOCKS, StakingManager
 from .bridge import BridgeService
 from .vm.compiler import compile_contract
 from .vm.engine import QuantumVM
@@ -51,9 +52,11 @@ class QuantumChain:
         "bridge_lock",
     )
     # Types that debit only the fee.
-    _DEBIT_FEE_TYPES = ("deploy_contract", "call_contract", "bridge_release")
+    _DEBIT_FEE_TYPES = ("unstake", "deploy_contract", "call_contract", "bridge_release")
     # Types that credit tx.value to the recipient.
     _CREDIT_TYPES = ("transfer", "data", "register_validator", "bridge_release")
+    # Types that change the sender's stake record. One per address and block.
+    _STAKE_TYPES = ("stake", "unstake")
 
     def _view_account(self, state_view: Dict[str, Tuple[int, float]], address: str) -> Tuple[int, float]:
         if address in state_view:
@@ -100,6 +103,8 @@ class QuantumChain:
         """
         if not tx.sender or not tx.recipient:
             return False, "Sender and recipient are required"
+        if not isfinite(tx.value) or not isfinite(tx.fee):
+            return False, "Value and fee must be finite numbers"
         if tx.value < 0:
             return False, "Value cannot be negative"
         if tx.tx_type not in (
@@ -148,6 +153,9 @@ class QuantumChain:
             # Fail closed: no minter set means nobody may mint.
             if not allowed or tx.sender not in allowed:
                 return False, "mint is restricted to the authorized minter"
+            # A mint debits nobody, so a fee on it would be paid out of nothing.
+            if tx.fee:
+                return False, "mint cannot carry a fee"
             return True, "ok"
 
         if tx.tx_type == "bridge_release":
@@ -216,6 +224,12 @@ class QuantumChain:
                 nonce, balance = self._view_account(state_view, tx.sender)
             if nonce != tx.nonce:
                 return False, "Invalid sender nonce"
+            if tx.tx_type in self._STAKE_TYPES:
+                stake_err = self._stake_error(tx)
+                if stake_err:
+                    return False, stake_err
+            if tx.tx_type in self._DEBIT_FEE_TYPES and balance < tx.fee:
+                return False, "Insufficient balance for fee"
             required_balance = tx.value + tx.fee
             if tx.tx_type in (
                 "transfer",
@@ -231,6 +245,20 @@ class QuantumChain:
         if state_view is not None:
             self._view_apply(state_view, tx)
         return True, "ok"
+
+    def _stake_error(self, tx: Transaction) -> str:
+        """Why this stake or unstake cannot apply to the saved stake record, or an empty string."""
+        record = db.get_stake(tx.sender)
+        if tx.tx_type == "stake":
+            if tx.value < self.config.min_stake:
+                return f"Minimum stake is {self.config.min_stake} {self.config.native_token}"
+            # The record holds one amount. A second stake would overwrite it and lose the first.
+            if record and float(record["amount"]) > 0:
+                return "Existing stake must be claimed first"
+            return ""
+        if not record or record["status"] != "active" or float(record["amount"]) <= 0:
+            return "No active stake"
+        return ""
 
     def validate_block(self, block: Block, previous_block: Optional[Block]) -> Tuple[bool, str]:
         """Validate block continuity, integrity, and contents."""
@@ -314,14 +342,23 @@ class QuantumChain:
         # sender both pass and a duplicate nonce or overspend is caught.
         state_view: Dict[str, Tuple[int, float]] = {}
         seen_nonce: set[Tuple[str, int]] = set()
+        stake_changes: set[str] = set()
         for tx in block.transactions:
             key = (tx.sender, int(tx.nonce))
             if tx.tx_type != "mint" and key in seen_nonce:
                 return False, f"Invalid tx {tx.tx_id}: duplicate sender nonce in block"
             seen_nonce.add(key)
+            if tx.tx_type in self._STAKE_TYPES:
+                if tx.sender in stake_changes:
+                    return False, f"Invalid tx {tx.tx_id}: second stake change for one address in block"
+                stake_changes.add(tx.sender)
             ok, msg = self.validate_transaction(tx, state_view=state_view)
             if not ok:
                 return False, f"Invalid tx {tx.tx_id}: {msg}"
+
+        # The proposer is paid total_fees, so it must be exactly what the senders pay.
+        if block.total_fees != round(sum(float(tx.fee) for tx in block.transactions), 6):
+            return False, "Block fees do not match its transactions"
 
         return True, "ok"
 
@@ -340,11 +377,18 @@ class QuantumChain:
         state_view: Dict[str, Tuple[int, float]] = {}
         kept: List[Transaction] = []
         dropped: List[str] = []
+        stake_changes: set[str] = set()
         for sender in order:
             for tx in sorted(by_sender[sender], key=lambda t: int(t.nonce)):
+                changes_stake = tx.tx_type in self._STAKE_TYPES
+                if changes_stake and sender in stake_changes:
+                    dropped.append(tx.tx_id)
+                    continue
                 ok, _msg = self.validate_transaction(tx, state_view=state_view)
                 if ok:
                     kept.append(tx)
+                    if changes_stake:
+                        stake_changes.add(sender)
                 else:
                     dropped.append(tx.tx_id)
         return kept, dropped
@@ -353,7 +397,7 @@ class QuantumChain:
         """Apply transactions, credit fees to validator, persist state, and clear mempool."""
         with self._lock:
             for tx in block.transactions:
-                self._apply_transaction(tx)
+                self._apply_transaction(tx, height=int(block.height))
 
             if block.total_fees > 0 and block.validator:
                 validator_account = db.get_account(block.validator)
@@ -366,7 +410,7 @@ class QuantumChain:
             db.insert_block(block)
             self.mempool.remove([tx.tx_id for tx in block.transactions])
 
-    def _apply_transaction(self, tx: Transaction) -> None:
+    def _apply_transaction(self, tx: Transaction, height: int) -> None:
         if tx.tx_type == "mint":
             recipient = db.get_account(tx.recipient)
             if recipient is None:
@@ -383,8 +427,6 @@ class QuantumChain:
             return
 
         sender = db.get_account(tx.sender)
-        recipient = db.get_account(tx.recipient)
-
         if sender is None:
             sender = Account(
                 address=tx.sender,
@@ -394,6 +436,9 @@ class QuantumChain:
                 is_validator=False,
                 created_at=tx.timestamp,
             )
+        # One object per address. With two copies of the same account, the second write
+        # would undo the debit and the nonce of the first.
+        recipient = sender if tx.recipient == tx.sender else db.get_account(tx.recipient)
         if recipient is None:
             recipient = Account(
                 address=tx.recipient,
@@ -416,6 +461,7 @@ class QuantumChain:
             sender.is_validator = True
             db.upsert_stake(sender.address, tx.value, status="active")
         elif tx.tx_type == "unstake":
+            sender.balance = round(sender.balance - tx.fee, 6)
             sender.nonce += 1
             sender.is_validator = False
             existing = db.get_stake(sender.address)
@@ -423,9 +469,9 @@ class QuantumChain:
                 db.upsert_stake(
                     sender.address,
                     existing["amount"],
-                    status="inactive",
+                    status="cooldown",
                     staked_at=existing["staked_at"],
-                    unstake_available_at=tx.timestamp,
+                    unstake_available_at=height + UNSTAKE_COOLDOWN_BLOCKS,
                 )
         elif tx.tx_type in ("deploy_contract", "call_contract"):
             sender.balance = round(sender.balance - tx.fee, 6)
@@ -530,12 +576,34 @@ class QuantumChain:
             "latest_block_time": latest.timestamp if latest else None,
         }
 
+    def _queue_conflict(self, tx: Transaction, waiting: Iterable[Transaction]) -> str:
+        """Why tx cannot wait beside these pending transactions, or an empty string."""
+        if tx.tx_type == "mint":
+            return ""
+        for pending in waiting:
+            if pending.sender != tx.sender:
+                continue
+            if tx.tx_type in self._STAKE_TYPES and pending.tx_type in self._STAKE_TYPES:
+                return "Stake change already pending"
+            if int(pending.nonce) == int(tx.nonce):
+                return "A transaction with this sender nonce is already pending"
+        return ""
+
+    def _refuse_at_queue(self, tx: Transaction, waiting: Iterable[Transaction]) -> str:
+        """Last look, under the mempool lock: a rival may have arrived or been mined during validation."""
+        conflict = self._queue_conflict(tx, waiting)
+        if conflict or tx.tx_type == "mint":
+            return conflict
+        account = db.get_account(tx.sender)
+        if account is not None and int(account.nonce) > int(tx.nonce):
+            return "Invalid sender nonce"
+        return ""
+
     def submit_transaction(self, tx: Transaction) -> Tuple[bool, str]:
-        if tx.tx_type != "mint":
-            for pending in self.mempool.get_all():
-                if pending.sender == tx.sender and int(pending.nonce) == int(tx.nonce):
-                    return False, "A transaction with this sender nonce is already pending"
+        conflict = self._queue_conflict(tx, self.mempool.get_all())
+        if conflict:
+            return False, conflict
         ok, msg = self.validate_transaction(tx, state_view=self.pending_state_view(tx.sender))
         if not ok:
             return False, msg
-        return self.mempool.add(tx)
+        return self.mempool.add(tx, lambda waiting: self._refuse_at_queue(tx, waiting))
