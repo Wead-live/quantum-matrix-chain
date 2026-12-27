@@ -21,7 +21,7 @@ from .vm.compiler import compile_contract
 from .vm.engine import QuantumVM
 from .vm.events import emit_event
 from .vm.state import ContractState
-from .vm.standards import QWD20Standard
+from .vm.standards import QWD20Standard, call_error, deploy_error
 
 
 class QuantumChain:
@@ -176,16 +176,22 @@ class QuantumChain:
             if tx.gas_limit < 0 or tx.gas_price < 0:
                 return False, "Invalid gas values"
             if tx.tx_type == "deploy_contract":
-                try:
-                    payload = json.loads(tx.data or "{}")
-                except Exception:
-                    return False, "Invalid deploy payload JSON"
-                standard = str(payload.get("standard", "qwd20")).lower()
+                error = deploy_error(tx.data)
+                if error:
+                    return False, error
+                standard = str(json.loads(tx.data or "{}").get("standard", "qwd20")).lower()
                 if standard not in ("qwd20", "custom"):
                     return False, "Unsupported contract standard"
             if tx.tx_type == "call_contract":
-                if not db.get_contract_state(tx.contract_address, "meta:standard"):
+                # The signature covers recipient but not contract_address.
+                if tx.contract_address != tx.recipient:
+                    return False, "contract_address must be the same as recipient"
+                standard = db.get_contract_state(tx.contract_address, "meta:standard")
+                if not standard:
                     return False, "Contract not found"
+                error = call_error(tx.data) if standard == "qwd20" else ""
+                if error:
+                    return False, error
             if tx.tx_type == "bridge_lock":
                 try:
                     payload = json.loads(tx.data or "{}")
