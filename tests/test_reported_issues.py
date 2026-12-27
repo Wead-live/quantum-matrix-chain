@@ -28,6 +28,7 @@ from quantum_blockchain.mempool import Mempool  # noqa: E402
 from quantum_blockchain.models import Account, Transaction, compute_tx_id  # noqa: E402
 from quantum_blockchain.producer import BlockProducer  # noqa: E402
 from quantum_blockchain.staking import UNSTAKE_COOLDOWN_BLOCKS  # noqa: E402
+from quantum_blockchain.vm.standards import QWD20Standard  # noqa: E402
 from quantum_blockchain.wallet import create_wallet, sign_transaction  # noqa: E402
 from tools.qmc_signer_proxy import start_proxy_server  # noqa: E402
 
@@ -233,6 +234,119 @@ def test_simultaneous_submissions_with_one_nonce(net, monkeypatch):
     assert sorted(ok for ok, _msg in answers) == [False, True]
     assert (False, "A transaction with this sender nonce is already pending") in answers
     assert net.mempool.size() == 1
+
+
+# --- QWD-20 token amounts -------------------------------------------------------
+
+CAROL, DAVE = "cc" * 20, "dd" * 20
+NOT_NUMBERS = ["NaN", "Infinity", "-Infinity", "1e400", '"abc"', "null", "[]"]
+
+
+def token(supply=100.0):
+    return QWD20Standard(), QWD20Standard().deploy(ALICE["address"], "Token", "TKN", supply)
+
+
+def call(tok, contract, caller, method, amount, **args):
+    """`amount` is raw JSON text, because json.dumps is not how an attacker writes NaN."""
+    fields = "".join(f'"{k}":"{v}",' for k, v in args.items())
+    return tok.call(contract, caller, '{"method":"%s","args":{%s"amount":%s}}' % (method, fields, amount))
+
+
+def test_token_transfer_to_self_keeps_the_balance(net):
+    tok, contract = token()
+    for _ in range(3):
+        assert call(tok, contract, ALICE["address"], "transfer", 100, recipient=ALICE["address"])["success"]
+        assert tok.balance_of(contract, ALICE["address"]) == 100.0
+
+
+def test_token_transfer_from_to_the_owner_keeps_the_balance(net):
+    tok, contract = token()
+    owner = ALICE["address"]
+    assert call(tok, contract, owner, "approve", 60, spender=CAROL)["success"]
+    assert call(tok, contract, CAROL, "transfer_from", 40, owner=owner, recipient=owner)["success"]
+    assert tok.balance_of(contract, owner) == 100.0
+    assert tok.allowance(contract, owner, CAROL) == 20.0
+
+
+def test_token_transfers_between_accounts_keep_the_total(net):
+    tok, contract = token()
+    owner = ALICE["address"]
+    assert call(tok, contract, owner, "transfer", 10, recipient=CAROL)["success"]
+    assert call(tok, contract, owner, "approve", 30, spender=CAROL)["success"]
+    assert call(tok, contract, CAROL, "transfer_from", 30, owner=owner, recipient=DAVE)["success"]
+    assert [tok.balance_of(contract, a) for a in (owner, CAROL, DAVE)] == [60.0, 10.0, 30.0]
+    assert not call(tok, contract, CAROL, "transfer", 10.000001, recipient=DAVE)["success"]
+
+
+@pytest.mark.parametrize("amount", NOT_NUMBERS)
+def test_token_amount_must_be_a_finite_number(net, amount):
+    tok, contract = token()
+    owner = ALICE["address"]
+    assert call(tok, contract, owner, "approve", 5, spender=CAROL)["success"]
+    assert not call(tok, contract, CAROL, "transfer", amount, recipient=CAROL)["success"]
+    assert not call(tok, contract, owner, "approve", amount, spender=CAROL)["success"]
+    assert not call(tok, contract, CAROL, "transfer_from", amount, owner=owner, recipient=CAROL)["success"]
+    # The second step of the reported attack: credit a clean account from an empty one.
+    assert not call(tok, contract, CAROL, "transfer", 1_000_000_000, recipient=DAVE)["success"]
+    assert [tok.balance_of(contract, a) for a in (owner, CAROL, DAVE)] == [100.0, 0.0, 0.0]
+    assert tok.allowance(contract, owner, CAROL) == 5.0
+
+
+@pytest.mark.parametrize("stored", ["nan", "inf", "-inf"])
+def test_a_balance_already_stored_as_nan_cannot_be_spent(net, stored):
+    tok, contract = token()
+    db.set_contract_state(contract, f"bal:{CAROL}", stored)
+    assert tok.balance_of(contract, CAROL) == 0.0
+    assert not call(tok, contract, CAROL, "transfer", 1, recipient=DAVE)["success"]
+
+
+def test_token_calls_on_the_chain(net):
+    """The same rules for signed transactions: refused before they are queued, and blocks keep coming."""
+    deploy = net.include(ALICE, "deploy_contract",
+                         data='{"args":{"name":"Token","symbol":"TKN","total_supply":100}}')
+    contract = db._get_conn().execute("SELECT DISTINCT contract_address FROM contract_state").fetchall()
+    assert len(contract) == 1 and deploy.tx_id
+    contract = contract[0][0]
+
+    def data(amount, to):
+        return '{"method":"transfer","args":{"recipient":"%s","amount":%s}}' % (to, amount)
+    where = {"recipient": contract, "contract_address": contract}
+    net.include(ALICE, "call_contract", data=data(100, ALICE["address"]), **where)
+    assert QWD20Standard().balance_of(contract, ALICE["address"]) == 100.0
+    for amount in NOT_NUMBERS:
+        assert net.refused(BOB, "call_contract", data=data(amount, BOB["address"]), **where) == "Amount must be positive"
+    for bad in ("[]", '{"args":[]}', '{"method":"nothing"}', "not json"):
+        assert net.refused(BOB, "call_contract", data=bad, **where)
+    net.include(ALICE, "call_contract", data=data(1, BOB["address"]), **where)
+    assert [QWD20Standard().balance_of(contract, w["address"]) for w in (ALICE, BOB)] == [99.0, 1.0]
+    assert total() == SUPPLY
+
+
+@pytest.mark.parametrize("supply", NOT_NUMBERS + ["-1"])
+def test_token_supply_must_be_a_finite_number(net, supply):
+    data = '{"args":{"name":"T","symbol":"T","total_supply":%s}}' % supply
+    assert net.refused(ALICE, "deploy_contract", data=data) == "total_supply must be a number of zero or more"
+
+
+@pytest.mark.parametrize("data,why", [
+    ("not json", "Invalid deploy payload JSON"), ("[]", "Invalid deploy payload JSON"),
+    ('{"args":[1]}', "args must be an object"), ('{"standard":"other"}', "Unsupported contract standard"),
+    ('{"standard":"custom","source":[1]}', "source must be an object")])
+def test_malformed_deploy_is_refused(net, data, why):
+    assert net.refused(ALICE, "deploy_contract", data=data) == why
+
+
+def test_a_signed_call_cannot_be_pointed_at_another_contract(net):
+    """contract_address is outside the signature, so it has to match the signed recipient."""
+    (tok, first), (_, second) = token(), token()
+    tx = net.tx(ALICE, "call_contract", recipient=first, contract_address=first,
+                data=json.dumps({"method": "transfer", "args": {"recipient": BOB["address"], "amount": 7}}))
+    tx.contract_address = second
+    assert net.chain.submit_transaction(tx) == (False, "contract_address must be the same as recipient")
+    tx.contract_address = first
+    assert net.chain.submit_transaction(tx)[0]
+    net.produce()
+    assert [tok.balance_of(c, BOB["address"]) for c in (first, second)] == [7.0, 0.0]
 
 
 # --- signer proxy ---------------------------------------------------------------
