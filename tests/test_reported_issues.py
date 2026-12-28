@@ -202,6 +202,55 @@ def test_block_must_pay_exactly_the_fees_of_its_transactions(net, monkeypatch):
     assert db.get_latest_block().height == height
 
 
+@pytest.mark.parametrize("extra", [0.000001, 0.01, 0.05])
+def test_a_fee_raised_after_signing_is_not_charged(net, extra):
+    """The fee is outside the signature, so whoever passes a transaction on can change it."""
+    tx = net.tx(ALICE, recipient=BOB["address"], value=1.0)
+    due, before = tx.fee, balance(ALICE)
+    tx.fee = round(due + extra, 6)
+    assert net.chain.submit_transaction(tx) == (True, "Transaction added")
+    block = net.produce()
+    assert [t.fee for t in block.transactions if t.tx_id == tx.tx_id] == [due]
+    assert round(before - balance(ALICE), 6) == round(1.0 + due, 6)
+    assert total() == SUPPLY
+
+
+def test_a_fee_far_from_the_calculated_fee_is_still_refused(net):
+    assert net.refused(ALICE, recipient=BOB["address"], value=1.0, fee=1.0) == "Fee mismatch"
+    assert net.refused(ALICE, recipient=BOB["address"], value=1.0, fee=0.0005).startswith("Insufficient witness fee")
+
+
+def test_a_proposer_cannot_raise_a_fee_in_its_block(net, monkeypatch):
+    tx = net.tx(ALICE, recipient=BOB["address"], value=1.0)
+    assert net.chain.submit_transaction(tx)[0]
+    seen = []
+    real = net.chain.validate_block
+
+    def raised(block, previous):
+        for item in block.transactions:
+            item.fee = round(item.fee + 0.05, 6)
+        block.total_fees = round(sum(item.fee for item in block.transactions), 6)
+        # Signatures and hashes are tested elsewhere. Here only the fee rule may object.
+        monkeypatch.setattr("quantum_blockchain.chain.compute_block_hash", lambda **_kw: block.hash)
+        seen.append(real(block, previous))
+        return seen[-1]
+    monkeypatch.setattr(net.chain, "validate_block", raised)
+    height = db.get_latest_block().height
+    net.producer._produce_block()
+    assert seen == [(False, f"Invalid tx {tx.tx_id}: fee is above the calculated fee")]
+    assert db.get_latest_block().height == height
+
+
+@pytest.mark.parametrize("suite", ["slh-dsa-128s", "dual-s"])
+def test_wallets_that_estimate_before_signing_still_work(net, suite):
+    """Without a signature the estimate assumes the largest one for this key size. The sender pays for the real one."""
+    wallet = create_wallet(suite)
+    net.include(ALICE, recipient=wallet["address"], value=100.0)
+    tx = net.include(wallet, recipient=BOB["address"], value=1.0)
+    assert tx.fee == calculate_fee(tx)
+    assert balance(wallet) == round(99.0 - tx.fee, 6)
+
+
 @pytest.mark.parametrize("field", ["value", "fee"])
 @pytest.mark.parametrize("number", [float("nan"), float("inf")])
 def test_amounts_must_be_finite(net, field, number):
