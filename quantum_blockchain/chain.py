@@ -361,6 +361,9 @@ class QuantumChain:
             ok, msg = self.validate_transaction(tx, state_view=state_view)
             if not ok:
                 return False, f"Invalid tx {tx.tx_id}: {msg}"
+            # The fee is outside the signature. The proposer receives it, so it may not be above the calculated fee.
+            if tx.tx_type != "mint" and tx.fee > calculate_fee(tx):
+                return False, f"Invalid tx {tx.tx_id}: fee is above the calculated fee"
 
         # The proposer is paid total_fees, so it must be exactly what the senders pay.
         if block.total_fees != round(sum(float(tx.fee) for tx in block.transactions), 6):
@@ -612,4 +615,7 @@ class QuantumChain:
         ok, msg = self.validate_transaction(tx, state_view=self.pending_state_view(tx.sender))
         if not ok:
             return False, msg
+        if tx.tx_type != "mint":
+            # The fee is outside the signature, so nobody is charged more than the calculated fee.
+            tx.fee = min(tx.fee, calculate_fee(tx))
         return self.mempool.add(tx, lambda waiting: self._refuse_at_queue(tx, waiting))
