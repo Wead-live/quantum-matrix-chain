@@ -341,6 +341,18 @@ def test_token_amount_must_be_a_finite_number(net, amount):
     assert tok.allowance(contract, owner, CAROL) == 5.0
 
 
+@pytest.mark.parametrize("amount", ["-100", "-0.000001", '"-100"', "0"])
+def test_token_amount_must_be_positive(net, amount):
+    """A negative transfer_from used to run in reverse and take the recipient's tokens without an allowance."""
+    tok, contract = token()
+    victim = ALICE["address"]
+    assert not call(tok, contract, CAROL, "transfer_from", amount, owner=CAROL, recipient=victim)["success"]
+    assert not call(tok, contract, DAVE, "transfer_from", amount, owner=CAROL, recipient=victim)["success"]
+    assert not call(tok, contract, CAROL, "transfer", amount, recipient=victim)["success"]
+    assert not tok.transfer_from(contract, CAROL, CAROL, victim, json.loads(amount))["success"]
+    assert [tok.balance_of(contract, a) for a in (victim, CAROL, DAVE)] == [100.0, 0.0, 0.0]
+
+
 @pytest.mark.parametrize("stored", ["nan", "inf", "-inf"])
 def test_a_balance_already_stored_as_nan_cannot_be_spent(net, stored):
     tok, contract = token()
@@ -364,6 +376,8 @@ def test_token_calls_on_the_chain(net):
     assert QWD20Standard().balance_of(contract, ALICE["address"]) == 100.0
     for amount in NOT_NUMBERS:
         assert net.refused(BOB, "call_contract", data=data(amount, BOB["address"]), **where) == "Amount must be positive"
+    drain = '{"method":"transfer_from","args":{"owner":"%s","recipient":"%s","amount":-100}}' % (BOB["address"], ALICE["address"])
+    assert net.refused(BOB, "call_contract", data=drain, **where) == "Amount must be positive"
     for bad in ("[]", '{"args":[]}', '{"method":"nothing"}', "not json"):
         assert net.refused(BOB, "call_contract", data=bad, **where)
     net.include(ALICE, "call_contract", data=data(1, BOB["address"]), **where)
